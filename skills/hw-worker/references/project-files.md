@@ -1,18 +1,18 @@
 # Project files
 
-Templates for every project state file. They live in the user's project under `design/`, and the simulation files under `sim/`. A worker writes them from these templates at project setup (ST0), and every worker keeps them current. Scripts read the CSV files, so keep the columns exactly as written here.
+Templates for every project state file. They live in the user's project under `design/`, the simulation files under `sim/`, and the firmware instructions in `firmware/`. A worker writes them from these templates at project setup (ST0), and every worker keeps them current. Copy a template only when the file does not exist: a file already there keeps its contents, and nothing from the template is merged into it. Scripts read the CSV files, so keep the columns exactly as written here.
 
 Placeholders are in angle brackets. Nothing in the examples comes from a real datasheet.
 
 ## Contents
 
-General rules; IDs; requirements.md; decisions.md; status.md; user-rules.md; sprints; compliance.csv; sections.csv; pins.csv; parts.csv; chosen-parts.csv; modules; rails.csv; separate-nets.csv; firmware.md; fab-capabilities.csv; constraints.csv; constraints-reviewed.csv; findings.csv; net-review.csv; checklists; reports; progress files; test-sweep.md; calcs; sim-models.csv; scenarios.csv; build.json; ownership.csv; passes; renders; briefs; .private-terms; scan-reviewed.csv.
+General rules; IDs; requirements.md; decisions.md; status.md; user-rules.md; sprints; compliance.csv; sections.csv; pins.csv; parts.csv; chosen-parts.csv; modules; rails.csv; separate-nets.csv; firmware/instructions.md; board-definition.csv; fab-capabilities.csv; stackup.csv; impedance.csv; stack-up records; constraints.csv; constraints-reviewed.csv; floorplan.csv; drc-accepted.csv; findings.csv; net-review.csv; checklists; reports; progress files; test-sweep.md; calcs; sim-models.csv; scenarios.csv; build.json; ownership.csv; passes; renders; briefs; .private-terms; scan-reviewed.csv.
 
 ## General rules
 
 - Markdown for text people read. CSV for tables scripts check.
 - CSV: UTF-8, one header row, comma separated, a field with a comma or quote in double quotes, one record per line. Several values in one field are separated by ";". Dates are YYYY-MM-DD.
-- Never delete a row. Change its result, or mark it "reopened (DC-nnn)" or "superseded by <ID>".
+- Never delete a row. Change its result, or mark it "reopened (DC-nnn)" or "superseded by <ID>". A part replaced under the same designator keeps its old rows, with the old MPN, marked superseded by the decision that replaced it; the new part's rows carry the new MPN.
 - Every row that comes from a part carries the MPN it was taken from, so a part swapped under the same designator is caught (`table_check.py stale`). A compliance row about an external part (a resistor the regulator's datasheet sizes) carries the designator of that part, or several joined by ";", and the MPN of the datasheet it came from; it stays current while that MPN is fitted somewhere. A pin row always carries its own part's MPN.
 - A table with a header and no rows is listed in an ordinary run, and fails from the schematic checkpoint (`--stage ST6`) unless a decision names the file and says why it is not needed (`compliance.csv`, `sections.csv`).
 - No client names, account details, passwords, keys, machine paths, user names or host names in any file (those terms go only in `.private-terms`). Paths are relative to the project root, and never point into the scratch folder.
@@ -71,7 +71,9 @@ Region of use: <...>
 ## Logical design        (blocks, interfaces, power tree, states: start-up, shutdown, sleep, wake, fault, removal)
 ## Board profile         (switch; on or off; reason: user answer or part choice)
 ## Test points           (bench; production test and programming)
-## Firmware instructions (not kept here: see design/firmware.md; pins in design/pins.csv)
+## Physical definition   (one frame for every figure: origin <corner>, x <direction>, y <direction>, seen from <top>)
+<item>: <figure> to the <near edge | centre | far edge> of <the part>, from the <board edge>. Source: <user, date, "quote" | coordinator's own reading>.
+## Firmware instructions (not kept here: see firmware/instructions.md; pins in design/pins.csv)
 ## To confirm            (one line per open point, in the form below)
 TC-001; open; needs the user's answer; <the question>; <item it belongs to, FR- or QC- or section>
 TC-002; open; proposed by a worker; <the proposed figure and its reason>; <item>
@@ -79,6 +81,8 @@ TC-003; answered (DC-nnn); needs research; <the question>; <item>
 ```
 
 Items you infer are marked "proposed, to confirm" and listed again under "To confirm", so the coordinator asks them as one batch at ST1. Never add a requirement the user did not state (WR-06).
+
+The physical definition holds every measured figure the user gives, verbatim, with what it is measured to and from which edge, all in the one frame its heading names. A figure that is the coordinator's own reading says so. The conversion to KiCad's frame happens in one place (the board generator, or one calculation), never figure by figure. The user is never asked to measure the same thing again.
 
 A To confirm line is `TC-nnn; <state>; <kind>; <question or proposal>; <item>`. The ID is never reused. The state is open, answered (DC-nnn) or withdrawn (DC-nnn). The kind is one of three: needs the user's answer; needs research; proposed by a worker. A proposal for every open point is welcome, and it is still not a value: a figure on a line that is open is not designed against until the user confirms it (WR-06). An answered or withdrawn line stays, with its decision.
 
@@ -121,14 +125,20 @@ Replaces: <DC-nnn, or several; only when this entry changes earlier decisions>
 Designs: logical <state>; electrical <state>; physical <state>
 Ownership: schematic <script|hand>; board <script|hand> (since DC-nnn); rule file <...> (detail in ownership.csv)
 KiCad folder: <hardware/ unless build.py --adopt recorded another folder; . for the project root>
-Execution mode: <parallel workers | one worker at a time | single session, briefs run in turn>
+Execution mode: <sub-agents, model set | sub-agents, model not set | no sub-agents>
 Settings: stop-and-ask = <default>; model split = <default>; reports = <normal>;
-  datasheet passes = <three for complex and pack parts>; commits = <offer at sprint close>;
+  datasheet passes = <three for complex and pack parts>;
   backup commits = <on | off>; datasheet reading = <up-front passes | as parts are placed>;
   log every prompt = <on | off>; market scan = <none | light | full>;
   simulation = <per module; declined: <modules, each with its DC-nnn>>; controller in the loop = <yes | no>;
-  sheets = <per block | one sheet>; assembly = <hand | board house>; derating = <policy or none>;
-  package size = <...>; form = <all SMD | mixed>
+  assembly = <hand | board house>; derating = <policy or none>; form = <all SMD | mixed>
+Run: <normal | lean>
+Commits: <on request | offered at sprint close | when needed>
+Private folders: <each folder that never goes public, and how it is kept out (ignored | a separate repository); or none>
+Router: <path>; <tag or commit>; own code <yes | no>
+Package size: floor <nothing below ...>; default <...>; exceptions <each with its exact scope and DC-nnn, or none>
+Habits: <default pull resistor value; how control pins are driven; converter copper; sheet style (one sheet with frames | a sheet per module)>
+Board maker: <the maker and service level the rules come from>
 Suppliers: <the user's suppliers, in order>; preferred makers: <list, or none>
 Tool version rule: <the user's own rule on versions and automatic updates, or none>
 Scratch folder: .hwtmp/
@@ -136,8 +146,8 @@ Third-party PDFs committed: <yes | no>
 Region of use: <...>
 User interface: <on the board | in an app | both>
 PDF route: <own PDF reading | macOS scripts | installed tool and version>; figures readable: <yes|no>
-Tools: KiCad <version, release date>; Python <version, release date>; compiler <...>; router <commit or tag>
-Guidelines (may be bent): <power paths first; one direction per layer; ...>
+Tools: KiCad <version, release date>; Python <version, release date>; compiler <...>
+Guidelines (may be bent): <escapes and datasheet-drawn lines first, then long cross-board nets longest first, then block-local nets; one direction per layer; ...>
 User's own habits: <placement and routing habits>
 Schematic drawing habits: <how the user draws rails, labels, wires and text, and balances a page>
 Sequencing: <for example: do not update the board until the schematic is done>
@@ -147,11 +157,16 @@ Expected DRC notes: <none, or empty here with one line per note below>
 Expected ERC items: <none, or empty here with one line per item below>
   - "<text in the violation>" on <item, for example Symbol U1 Pin 3>, DC-nnn
 Review baselines: schematic review <BR-> at <commit>; board review <BR-> at <commit>
-Checkpoints: <requirements read; schematic checkpoint; 3D sign-off; board checkpoint>
+Checkpoints: <requirements read; schematic checkpoint; 3D sign-off; board checkpoint board:<hash> <date> DC-nnn>
+Due at checkpoints: <none, or one line per item below>
+  - <what is due, for example "full review">, before <the checkpoint>, <why: the DC- or BR- ID>
+Unread parts: <none, or the designators whose datasheets are not read yet, with the DC- that lets work go on>
 Sheet progress: <one line per sheet below>
   - <module>: <not started | drawn | checked | basics review done | simulated | accepted>
 Accepted, not yet drawn: <none, or one line per item below>
   - <the fix or change the user accepted>, DC-nnn, <sheet>
+Sprint step in progress: <SP-nn step n, or none>
+Briefs out: <BR- IDs of the units running now, or none>
 Waiting on the user: <none, or one line per item below; the one standing list>
   - <decision or data needed>, <since date>, <what it holds up>
 Next thing to look at: <what the user can next look at, and how many steps away it is>
@@ -159,17 +174,32 @@ Next step: <written before every long run, at a pause and at the end of a day; w
 Skills version: hw-skills <version>; scripts copied <date>
 ```
 
+Each line has one writer. A unit writes only its own lines, and reports any other line it finds wrong.
+
+| Line | Writer |
+|---|---|
+| Settings, Run, Commits, Private folders, Package size, Habits, Board maker, Suppliers, Tool version rule, Third-party PDFs committed, Region of use, User interface, Guidelines, User's own habits, Schematic drawing habits, Sequencing | the coordinator, from the user's answers; the setup worker writes the first copy from the confirmed table |
+| Execution mode, PDF route, Tools, Router, Scratch folder, Skills version | the setup worker |
+| Designs, Sprint step in progress, Briefs out, Waiting on the user, Next thing to look at, Review baselines (from each review report), Checkpoints, Due at checkpoints, "Accepted, not yet drawn" | the coordinator |
+| Unread parts | adoption; then the merge writer, as each part's datasheet is read |
+| Ownership, KiCad folder | adoption and `build.py --adopt`; later, the unit that changes ownership |
+| Control inputs, Sheet progress | the build worker of that sheet |
+| Expected DRC notes, Expected ERC items | the unit that changes the list, under its decision |
+| Next step | the coordinator; a worker at a pause (`references/repository.md`, Git and commits) |
+
 The supplier order is asked once at setup. Every later part search, price and proposal follows it without asking again. An item leaves "Accepted, not yet drawn" only when the build that draws it has passed its checks.
 
-`fab.py` reads the expected DRC notes in exactly that form, one indented line each. A schematic-parity note that is not listed there is a violation.
+`fab.py` reads the expected DRC notes in exactly that form, one indented line each. It also reads the `Checkpoints:` line, items joined by ";". The coordinator adds each item in the turn the user agrees that checkpoint; a line still holding the template's angle brackets records nothing. The board checkpoint item is tied to the board: after the user agrees it, run `board_check.py compare --hash BOARD` and record `board checkpoint board:<hash>` (its first line gives `board:<hash>`) with the date and decision, in place of any earlier board checkpoint item. The hash is the board's meaning, with UUIDs, item order and zone fills left out. `fab.py` makes no order files while there is no board checkpoint item, the item has no hash, or the hash is not the board's, unless the user's decision is passed; `build.py` with no stages named skips its fab stage in the same cases and says why. Any later change to the board needs the checkpoint again.
 
-`build.py` reads the expected ERC items in the same form. They are for violations that wait on work not yet done, such as a sheet not yet drawn, each under a decision. The ERC stage compares the list, not the count: a violation with no line stops the build, and so does a line whose violation is gone. When the lists agree, the build goes on and exports the netlist. The report is `ERC.json` in the KiCad folder; keep it out of git.
+A hand edit round keeps the board as given in `design/handover/<brief ID>.kicad_pcb`, the other side of the read-back's compare, until the read-back report exists (`references/adapting.md`, A hand edit round). A schematic-parity note that is not listed there is a violation.
+
+`build.py` reads the expected ERC items in the same form. They are for violations that wait on work not yet done, such as a sheet not yet drawn, and for violations the user decided to carry (in an adopted project, for example), each under a decision. The ERC stage compares the list, not the count: a violation with no line stops the build, and so does a line whose violation is gone. When the lists agree, the build goes on and exports the netlist. The report is `ERC.json` in the KiCad folder; keep it out of git.
 
 What an expected ERC item may name. The text is a part of the violation's description. The item is the start of one item description in the report, for example `Symbol U1 Pin 3`: the kind, the designator, and the pin if one pin is meant. A designator of a part is compared exactly. The number of a power symbol or power flag reference is ignored on both sides: `#PWR104` and `#PWR106` both read as `#PWR`, and `#FLG01` as `#FLG`. Several power symbols sit on one net, and KiCad names any one of them, not the same one in every run. Write such an item as `Symbol #PWR Pin 1`; a line written with a number still works. So one line covers that text on any power symbol or flag, and two violations of that kind cannot be told apart by the list: say in the decision which nets it covers.
 
 ## user-rules.md
 
-`design/user-rules.md`: the user's standing rules, the ones that cut across the whole project. Short. Every brief cites it and every worker reads it. A rule, or a capability the user adds in the middle of the project, is written here in the turn it is given, so it is not lost.
+`design/user-rules.md`: the user's standing rules, the ones that cut across the whole project. Short. Every broad brief cites it and its worker reads it; a narrow brief quotes the rules that apply; a blind review neither reads nor cites it. A rule, or a capability the user adds in the middle of the project, is written here in the turn it is given, so it is not lost.
 
 ```
 # The user's standing rules
@@ -298,9 +328,9 @@ kind,match,mpn,supplier_pn,decision,except_refs
 
 ## modules
 
-A module is a sub-sheet under the top sheet. Four tables that scripts read, and one prose file.
+A module is a sub-sheet under the top sheet or, when the sheet style on the `Habits:` line is one sheet, a titled functional frame on that sheet. Four tables that scripts read, and one prose file.
 
-`design/modules.csv`, one row per module. `ref_block` is the module's fixed block of designator numbers.
+`design/modules.csv`, one row per module. `sheet` is the module's sheet file, or for a frame `frame:<title>`, where the title is the first text inside the frame. `ref_block` is the module's fixed block of designator numbers; an adopted design whose designators are not in blocks may leave it empty, and says so in `purpose`.
 
 ```
 module,sheet,ref_block,purpose
@@ -330,9 +360,9 @@ Parts: <the main parts, by MPN, and why each is there>
 Open points: <none, or each open point with its TC- or FD- ID>
 ```
 
-The drawing order starts with the top sheet and ends with the processor sheet, so every other module's pin needs are known before the processor's pins are given out. The tables are what the scripts read; where the prose and a table disagree, the table is corrected first and the prose follows. `sch_check.py modules` checks that the tables agree with each other, that there is exactly one sheet per module (a sheet of text only, such as the firmware page, needs no module), that the top sheet holds only the module boxes, that every designator sits in its module's block, and that every net that joins two or more sheets is a net in `module-nets.csv` that joins only the modules listed for it. A net of `module-nets.csv` stays a net of its own: when it is drawn with part pins on it and KiCad has joined it to another net, such as a rail, the check fails and names that net.
+The drawing order starts with the top sheet and ends with the processor sheet, so every other module's pin needs are known before the processor's pins are given out. The tables are what the scripts read; where the prose and a table disagree, the table is corrected first and the prose follows. For a design drawn as frames on one sheet, `sch_check.py modules` checks each `frame:<title>` row against the frames it finds on the sheet; never relabel the sheet in a copy to pass the check. For the sheet form, `sch_check.py modules` checks that the tables agree with each other, that there is exactly one sheet per module (a sheet of text only, such as the firmware page, needs no module), that the top sheet holds only the module boxes, that every designator sits in its module's block, and that every net that joins two or more sheets is a net in `module-nets.csv` that joins only the modules listed for it. A net of `module-nets.csv` stays a net of its own: when it is drawn with part pins on it and KiCad has joined it to another net, such as a rail, the check fails and names that net.
 
-Removing a module is a procedure of its own. Handle each of these, and list them in the report: its sheet file; its row in `ownership.csv`; its rows in `modules.csv`, `module-nets.csv`, `rails.csv` and `separate-nets.csv`; its section in `modules.md`; its lines in `firmware.md` and its folder under `sim/`; its rows in the part tables, marked superseded, not deleted; its open findings, each closed with the reason; and its designator block, which is not given to another module. List every file that is now stale; the user agrees before any is removed (`references/repository.md`, Layout).
+Removing a module is a procedure of its own. Handle each of these, and list them in the report: its sheet file; its row in `ownership.csv`; its rows in `modules.csv`, `module-nets.csv`, `rails.csv` and `separate-nets.csv`; its section in `modules.md`; its lines in `firmware/instructions.md` and its folder under `sim/`; its rows in the part tables, marked superseded, not deleted; its open findings, each closed with the reason; and its designator block, which is not given to another module. List every file that is now stale; the user agrees before any is removed (`references/repository.md`, Layout).
 
 ## rails.csv
 
@@ -357,9 +387,9 @@ net_a,net_b,link_part,reason
 
 `sch_check.py rails` fails when the two nets are joined by anything but their one `link_part`.
 
-## firmware.md
+## firmware/instructions.md
 
-`design/firmware.md`: the firmware instructions, the list of what the hardware leaves to firmware. How it is collected: `references/firmware-instructions.md`.
+`firmware/instructions.md`: the firmware instructions, the list of what the hardware leaves to firmware. It is public in every project, because it is the hand-over to whoever writes the firmware: it cites no path inside a private folder (the `Private folders:` line of `design/status.md`), and the public build reads it, never a private file. It replaces `design/firmware.md`; a script that finds only `design/firmware.md` stops and says to move it. How it is collected: `references/firmware-instructions.md`.
 
 ```
 # Firmware instructions: <project>
@@ -376,6 +406,27 @@ must: <a duty that crosses modules>; reads <...>; threshold <...>; respond withi
 - A missing figure is written as missing, never filled in. Where sources disagree, both are listed on the line, each with its place.
 - A "must" line that is the only guard of a hardware start-up condition carries the words "only guard at start-up" after its status.
 
+## board-definition.csv
+
+The board definition: what is decided about the board before any placement, asked when the board process starts (the coordinator's questions, Board definition). One row per item.
+
+```
+item,value,source,note
+size,"<width> x <height> mm, <shape>, <area> mm2",from user,provisional until the enclosure is known
+assembly_sides,one side (top),DC-<n>,
+surface_finish,<finish>,DC-<n>,"flat finish for the finest-pitch part, <part>"
+power_widths,CN-<n>; CN-<n>,DC-<n>,"widths from the current budget, calculation in design/calcs/"
+mounting_holes,"<count> x <screw>, plated, board-only",from user,joined to no net
+```
+
+These rows are invented examples of the format.
+
+- Items, with the checkpoint each is due at. At the logical design (ST4): `size` (outline size and shape, and the area), `assembly_sides`. At the board rules (ST7): `layers`, `thickness`, `copper_weight`, `surface_finish`, `layer_use` (what each copper layer is for), `power_widths`, `ground_plan`, `via_plan` (via size, via-in-pad or not, tented or plugged), `quality_class` (the IPC class), `copper_fill` (fill, stitching, teardrops). At the physical definition (ST8): `outline` (corner radii, cut-outs, slots, edge features), `mounting_holes`, `heat`.
+- `source`: "from user", a page, a file in the repository by its path from the project root, a decision `DC-nnn` (decided and reported), or `provisional: DC-nnn` before the board checkpoint.
+- `layers` and `thickness` agree with `design/stackup.csv` once it exists; `power_widths` names the CN- constraints that carry the widths, or starts "none" with the reason; `quality_class` names 1, 2 or 3.
+- `mounting_holes` says how the holes come: `schematic` (a mounting-hole symbol, needed for a hole joined to a net, such as ground or chassis), `board-only` (a footprint placed on the board directly, joined to no net), `both`, or `none`. A board-only footprint whose pads join a net fails: a part joined to a net comes from the schematic.
+- `table_check.py boarddef` checks all of this; with `--stage` it fails an item due at or before that checkpoint and not given.
+
 ## fab-capabilities.csv
 
 Board house and assembler limits and fees. Every value has a source: a URL and the date read, or "from user". Never from memory.
@@ -390,7 +441,40 @@ assembly_fee_extended_part,<value>,<page>,<date>,assembly,,feeds the cost total
 
 `rule_value` is never tighter than the capability allows. `table_check.py fabcap` checks sources and rule values. A table with a header and no rows is listed, and fails from the board checkpoint on (`--stage ST11`).
 
-`project_settings.py` turns the `rule_value` (in mm) of these items into board minimums and rules: min_track, min_clearance, min_via_diameter, min_via_drill, via_annular, pth_annular, min_hole_to_hole, via_hole_clearance, pth_hole_clearance, edge_clearance, silk_clearance, silk_text_height, silk_text_thickness. A missing one keeps KiCad's default and is listed. Other items (assembly limits, fees) are not rules.
+`project_settings.py` turns the `rule_value` (in mm) of these items into board minimums and rules: min_track, min_clearance, min_via_diameter, min_via_drill, via_annular, pth_annular, min_hole_to_hole, via_hole_clearance, pth_hole_clearance, edge_clearance, silk_clearance, silk_text_height, silk_text_thickness, and, where the maker states them apart, mask_to_copper, mask_web, smd_pad_to_pad, pad_hole_to_hole and pth_hole_clearance_inner. A missing one of the first list keeps KiCad's default and is listed; the second list may be missing without a note. Other items (assembly limits, fees, the castellation figures, the assembly service's accepted stack-ups and smallest board) are not rules, but they are read from the same pages and kept here with their sources.
+
+Values are read for the exact layer count, copper weight and service ordered: the `service_level` column says which. The stack-up itself is not kept here; it is `design/stackup.csv`.
+
+## stackup.csv
+
+`design/stackup.csv`: the one stack-up record in force. The generator writes the board's stack-up from it, `board_check.py stackup` reads the saved board back against it, and `fab.py` writes the order notes from it.
+
+```
+layer,kind,thickness_mm,material,dk,source
+,board,<ordered thickness>,<the maker's stack-up code>,,datasheets/<maker>_stackup_<code>_<date>.txt
+F.Mask,mask,<>,<>,<>,datasheets/<maker>_stackup_<code>_<date>.txt
+F.Cu,copper,<>,,,datasheets/<maker>_stackup_<code>_<date>.txt
+,prepreg,<>,<>,<>,datasheets/<maker>_stackup_<code>_<date>.txt
+In1.Cu,copper,<>,,,datasheets/<maker>_stackup_<code>_<date>.txt
+```
+
+`kind` is board, copper, prepreg, core or mask. The first row is the board row: `layer` empty, `material` the maker's stack-up code, `thickness_mm` the thickness ordered, `source` the dated record file. The other rows run from top to bottom, as the maker's page lists them; dielectric rows have an empty `layer`. `source` is a saved record in `datasheets/` that is marked in force; never a figure typed from a page that was not saved. The maker's finished thickness and its tolerance, and the sum of the layers, are reported beside the ordered thickness; they are not a second board row. A replaced stack-up is a new set of rows under a decision; the old record stays in `datasheets/`, marked superseded.
+
+## impedance.csv
+
+`design/impedance.csv`: the controlled lines.
+
+```
+class,mode,target_ohm,layer,ref_layers,width_mm,gap_mm,spacing_mm,source
+<net class>,coplanar,<target>,F.Cu,In1.Cu,<width>,<gap to ground>,,datasheets/<maker>_stackup_<code>_<date>.txt
+<net class>,differential,<target>,F.Cu,In1.Cu,<width>,,<spacing>,datasheets/<maker>_stackup_<code>_<date>.txt
+```
+
+`mode` is single, coplanar, differential or coplanar-differential, and matches the copper the board will have: a line with ground fill beside it is coplanar. `gap_mm` is the gap to ground copper entered in the calculator; it is also a clearance constraint between the line and ground copper. `spacing_mm` is the pair spacing, for a pair routed coupled only. `source` is the calculator record file. A figure chosen by judgement says so in its record's text reading.
+
+## stack-up records
+
+Each stack-up page, price page or calculator result the user supplies or a worker reads is filed in the same turn as `datasheets/<maker>_stackup_<code>_<date>.<png or pdf>`, with a text reading beside it, `datasheets/<maker>_stackup_<code>_<date>.txt`, that names the stack-up, the line type, the gap, the tolerance and the units. `<maker>` is a short generic word the user chooses; `<code>` the maker's stack-up code; `<date>` the date read. Each has a line in `datasheets/README.md` that says whether it is in force or superseded, and by which decision.
 
 ## constraints.csv
 
@@ -412,8 +496,9 @@ These rows are invented examples of the format, not rules. Which constraints a p
 - `enforced_by` takes only three forms: `dru:<rule name>` (a rule in the generated rule file), `check:<board_check sub-command> <CN- ID>`, `review:<checklist ID>`. Use `check:` or `dru:` wherever one fits; a `review:` enforcer alone needs the reason in `note`. `table_check.py constraints` checks the rule or check exists, that every `review:` constraint has a verdict in the latest board review report, and that every `review:` constraint has a `note`.
 - `sufficiency`: whole, partial or no, with the review that judged it.
 - `standard_or_own`: the named standard, "datasheet", or "own figure".
-- `objects` of a `dru:` row: net names as in the netlist (a labelled net starts with "/"), joined by ";". `project_settings.py` writes the rules. `dru:netclass <Name>` sets that net class, with kinds clearance, width, via_diameter or via_drill; its objects become the class's net patterns, where wildcards work. `table_check.py constraints` accepts such a row when the class is in the `.kicad_pro` and the rule file holds the class's rule of the row's own kind only: `netclass <Name> clearance` for a clearance row, `netclass <Name> width` for a width row (via rows need the class only). A class that sets a clearance and no width passes. With no rule file (a hand-made project), a `dru:netclass <Name>` row is accepted when the class is in the `.kicad_pro` and its value there reaches the row's limit; the output names these rows, and a clearance carried this way is partial for zones (`references/adapting.md`, Net classes with no rule file). Any other `dru:<rule name>` becomes a rule of that name, with kinds clearance, width, max_length, no_vias, max_vias or creepage, matching exact net names. Another kind with a `dru:` enforcer stops the build: use `check:` or `review:`.
-- `objects` of a `check:` row: what the sub-command reads, joined by ";": pads as `U1.3`, parts as `C5`, net names, and keyed items such as `layer:F.Cu`, `zone:<name>`, `area:x1,y1,x2,y2`, `within:<mm>`, `in:U1.3`, `noisy:<net>`, `plane:GND on In1.Cu`. `board_check.py --help` lists which each sub-command takes.
+- `objects` of a `dru:` row: net names as in the netlist (a labelled net starts with "/"), joined by ";". `project_settings.py` writes the rules. `dru:netclass <Name>` sets that net class, with kinds clearance, width, via_diameter or via_drill; its objects become the class's net patterns, where wildcards work. `table_check.py constraints` accepts such a row when the class is in the `.kicad_pro` and the rule file holds the class's rule of the row's own kind only: `netclass <Name> clearance` for a clearance row, `netclass <Name> width` for a width row (via rows need the class only). A class that sets a clearance and no width passes. With no rule file (a hand-made project), a `dru:netclass <Name>` row is accepted when the class is in the `.kicad_pro` and its value there reaches the row's limit; the output names these rows, and a clearance carried this way is partial for zones (`references/adapting.md`, Net classes with no rule file). Any other `dru:<rule name>` becomes a rule of that name. Its kinds are clearance, width, max_length, min_length, length (limit "min-max" in mm, for example 20-45: one KiCad length constraint with both), skew (the most a net of the rule may differ in length from the longest, in mm), no_vias, max_vias, creepage, physical_clearance, hole_clearance, hole_to_hole, edge_clearance, silk_clearance, connection_width, annular_width, hole_size, via_diameter and disallow. Its objects are exact net names, or keyed objects that form the rule's condition: `class:`, `footprint:`, `courtyard:`, `area:`, `inside:`, `type:`, `padtype:`, with `layer:` and `severity:` as rule clauses; objects of one key are joined by "or" and keys by "and", and a key that starts with `other_` (`other:` for a net) names the second item of a two-item rule, which is then written for both orders. `project_settings.py` lists the exact forms. Another kind with a `dru:` enforcer stops the build: use `check:` or `review:`.
+- Rule order: KiCad applies the last matching rule, so `project_settings.py` writes the maker's floor, then the Default class, then the maker's rules for one kind of item, then the other classes, then the `dru:` rows in their order in this file. Write an exception's row after the row it excepts. An exception is scoped to its items (named footprints, both orders of a pair, a layer, an area), never a global lowering, and cites its decision in `note`.
+- `objects` of a `check:` row: what the sub-command reads, joined by ";": pads as `U1.3`, parts as `C5`, net names, and keyed items such as `layer:F.Cu`, `zone:<name>`, `area:x1,y1,x2,y2`, `within:<mm>`, `in:U1.3`, `noisy:<net>`, `plane:GND on In1.Cu`, `neck:<mm>` (with `plane_one_piece`). `board_check.py --help` lists which each sub-command takes. The checks `floorplan` and `stackup` also read `design/floorplan.csv` and `design/stackup.csv`.
 
 ## constraints-reviewed.csv
 
@@ -425,6 +510,31 @@ CN-031,distance,"<part>; <pin>",<value>,check:distance CN-031,BR-07-02,<date>
 ```
 
 `table_check.py constraints` compares `constraints.csv` with it. A row whose kind, objects, limit or enforcer changed since the review needs a DC- ID in its `note`; without one it is listed, and fails from the board rules checkpoint (`--stage ST7`). Rows added since the review need a sufficiency verdict, and are listed. With no baseline file it says so, and fails from the board checkpoint (`ST11`). Record a new baseline after every sufficiency review.
+
+## floorplan.csv
+
+`design/floorplan.csv`: the zones, channels and keep-outs planned before any part is placed (`references/board.md`, Floor plan).
+
+```
+kind,name,layer,area,nets,order,note
+zone,<power>,,<x y>;<x y>;<x y>;<x y>,,,<what the zone holds>
+zone,<digital>,,<x y>;<x y>;<x y>;<x y>,,,
+channel,<bus to controller>,F.Cu,<x y>;<x y>;<x y>;<x y>,<net>;<net>,1,<no vias (CN-nnn)>
+keepout,<antenna clear space>,,<x y>;<x y>;<x y>,,,<from the module guide (DS-nnn)>
+```
+
+`kind` is zone, channel or keepout. `area` is a polygon in board millimetres, its points as `x y` joined by ";". `nets` (channels only) are net names joined by ";". `order` is a channel's place in the routing order, 1 first; empty for zones and keep-outs. The generator draws zones on the user layer User.1 "Zones" and channels on User.2 "Channels", never plotted, and `project_settings.py` gives each channel's nets a ratsnest colour. `board_check.py floorplan` counts zone membership and crossings against this table. A zone or channel the user moves by hand is read back into this table (`references/adapting.md`, A hand edit round).
+
+## drc-accepted.csv
+
+`design/drc-accepted.csv`: DRC items the user accepted, one by one.
+
+```
+type,description,position,items,rule,net,decision
+<DRC type>,"<the item's description>",<x y>,<item reference>;<item reference>,<rule text, for a rule item>,<net, for a via-count item>,DC-nnn
+```
+
+`position` is `x y` in mm; `items` the item references of the violation, joined by ";", in either order for a two-item violation. Each row names its decision. A new DRC item still stops the build, an accepted item found at another place stops it too, and an accepted item no longer reported is listed until the table is brought up to date by decision. Every script that reads DRC output uses this one table. A run-wide waiver by decision ID is not used for violations.
 
 ## findings.csv
 

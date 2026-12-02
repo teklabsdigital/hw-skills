@@ -10,7 +10,8 @@ at the project root, never into scripts/ or the root, so no file of the project 
 It copies only files that are not there yet. A file already there with other bytes stops it (exit
 2) with the list, and nothing is copied. Then, from the project root:
 
-    python3 hwskills/build.py                        all stages
+    python3 hwskills/build.py                        all stages; fab only while the board checkpoint
+                                                     is recorded for this board (below)
     python3 hwskills/build.py sch erc netlist bom    only these (they always run in the order below)
     python3 hwskills/build.py --twice [stages]       build twice and compare every output byte for byte
 
@@ -49,11 +50,26 @@ Stages (cwd is the KiCad folder):
     erc      kicad-cli sch erc -> ERC.json                  stops on any violation, warnings included,
                                                             that is not an expected item (below)
     netlist  kicad-cli sch export netlist -> <name>.net     machine path and export time stripped
-    bom      kicad-cli sch export bom -> <name>_bom.csv     grouped, with the four sourcing fields
+    bom      kicad-cli sch export bom -> <name>_bom.csv     grouped, with the four sourcing fields and a
+                                                            DNP column; not-fitted parts on their own lines
     board    scripts/gen_pcb.py <name>.net <name>.kicad_pcb run with a Python that can import pcbnew;
-                                                            skipped when there is no gen_pcb.py
+                                                            skipped when there is no gen_pcb.py. Then,
+                                                            when design/stackup.csv exists, the board
+                                                            file's stack-up is compared with it
+                                                            (board_check.py stackup); a difference
+                                                            stops the build (exit 1)
     fab      fab.py <name>.kicad_pcb <order_folder> <order_options>
-                                                            order files (see fab.py)
+                                                            order files (see fab.py). With no stages
+                                                            named, it runs only when the
+                                                            'Checkpoints:' line of design/status.md
+                                                            holds "board checkpoint board:<hash>" and
+                                                            <hash> is the meaning hash of the board as
+                                                            built (board_check.py compare --hash
+                                                            BOARD); else it is skipped with a note
+                                                            that says why. So a full build after a
+                                                            later board change writes no order files.
+                                                            Named, it always runs, and fab.py itself
+                                                            stops on the same test
 
 Exports (the netlist and the BOM) and the order files are not design files: every run writes them
 again, and they are not protected. A hand edit to an export is lost; make it in the schematic.
@@ -78,10 +94,15 @@ Options:
     --name NAME            KiCad project name (default: "project" in design/build.json, else the
                            one .kicad_pro or .kicad_sch in the KiCad folder)
     --waive DC-nnn         a recorded decision that waives violations; used by the ERC stage and passed
-                           on to the generators (gen_sch.py, gen_pcb.py) and to fab.py
+                           on to the generators (gen_sch.py, gen_pcb.py) and to fab.py (where it passes
+                           only the board checkpoint and the assembly drawing's designators)
+    --out-of-sync DC-nnn   passed on to fab.py only: the user's recorded decision to make order files
+                           from a board out of sync with the schematic (fab.py prints the differences
+                           and writes them at the top of ORDER_NOTES.md)
     --keep-hand PATH       record PATH as hand-owned (choice 1 below); its stage is skipped from now on
     --overwrite PATH=DC-n  let this build overwrite PATH, under that recorded decision (choice 3)
-    --ignore-lock          build although a KiCad lock file is present
+    --ignore-lock          build although a KiCad lock file is present: only when the user has said
+                           KiCad is closed and the lock file is stale
     --adopt                adopting an existing project: record every design file in the KiCad folder
                            that has no ownership record as hand-owned, then stop (no stage runs). When
                            status.md names no KiCad folder and hardware/ holds no KiCad project, the
@@ -94,6 +115,11 @@ Options:
                            "COMMAND (own build)" as writer and the hash on disk; every other file stays
                            hand-owned, and the reason is printed. The project itself is not written,
                            except design/ownership.csv.
+    --record PATH... --writer "COMMAND"
+                           after a run of the project's own build: record each file (relative to the root)
+                           as script-owned, writer "COMMAND (own build)", with its hash on disk. The
+                           project checks in design/build.json run first; with none listed, or one
+                           failing, nothing is recorded (exit 2 or 1). No stage runs.
 
 Ownership step (design/ownership.csv). Before a generator stage runs, every design file in the
 KiCad folder is hashed and compared with the hash of the last script write:
@@ -158,9 +184,10 @@ OUTPUTS_ENV = "HWSKILLS_OUTPUTS"
 STAGES = ("sch", "erc", "netlist", "bom", "board", "fab")
 ERC_REPORT = "ERC.json"     # the ERC stage's report, in the KiCad folder; it holds the run's time, so git-ignore it
 BOM_FIELDS = ("Reference", "${QUANTITY}", "Value", "Manufacturer", "MPN", "Supplier", "Supplier PN",
-              "Footprint", "Datasheet")
+              "Footprint", "Datasheet", "${DNP}")
 BOM_LABELS = ("Reference", "Qty", "Value", "Manufacturer", "MPN", "Supplier", "Supplier PN",
-              "Footprint", "Datasheet")
+              "Footprint", "Datasheet", "DNP")
+BOM_GROUP = ("Value", "Footprint", "MPN", "${DNP}")     # a fitted and a not-fitted part never share a line
 # Design files (what the ownership record covers): hwcommon.DESIGN_EXT and DESIGN_NAMES.
 
 
@@ -412,8 +439,45 @@ def last_written(root, path, digest_recorded):
     return None
 
 
-def meaning_diff(path, old, new, note=""):
-    """Plain lines saying what changed in meaning between two versions of a design file."""
+def _copper_items(tree):
+    """Counter of the board's tracks, arcs and vias, each as its text without its UUID."""
+    import collections
+    out = collections.Counter()
+
+    def text(n):
+        return "(" + " ".join(text(x) if isinstance(x, list) else str(x) for x in n) + ")"
+    for kind in ("segment", "arc", "via"):
+        for item in [n for n in tree if isinstance(n, list) and n and n[0] == kind]:
+            out[text([x for x in item if not (isinstance(x, list) and x and x[0] in ("uuid", "tstamp"))])] += 1
+    return out
+
+
+def board_compare(root, old, new):
+    """Lines from board_check.py compare (every object in meaning) on the two versions, or None when
+    that check is not beside this file or does not run. Files go in .hwtmp/ only."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board_check.py")
+    if not root or not os.path.isfile(script):
+        return None
+    tmp = scratch_dir(root)
+    try:
+        a, b = os.path.join(tmp, "before.kicad_pcb"), os.path.join(tmp, "after.kicad_pcb")
+        for p, data in ((a, old), (b, new)):
+            with open(p, "wb") as f:
+                f.write(data)
+        res = subprocess.run([sys.executable, script, "compare", a, b], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace")
+        if res.returncode not in (0, 1):
+            return None
+        lines = [l.strip() for l in res.stdout.splitlines() if l.strip()]
+        return lines or ["board_check.py compare: %s" % ("equal" if res.returncode == 0 else "differ")]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def meaning_diff(path, old, new, note="", root=None):
+    """Plain lines saying what changed in meaning between two versions of a design file. For a board,
+    board_check.py compare when root is given and the check runs, else this file's own summary
+    (footprints, pad nets, counts, and every track, arc and via)."""
     import hwcommon
     if old is None:
         return ["no version to compare with: the last script write is not in git at the recorded hash, and "
@@ -421,6 +485,10 @@ def meaning_diff(path, old, new, note=""):
             ([note] if note else [])
     if old == new:
         return ["the bytes are the same"]
+    if path.endswith(".kicad_pcb") and root:
+        got = board_compare(root, old, new)
+        if got is not None:
+            return got
     out = []
     try:
         if path.endswith(".kicad_pcb"):
@@ -446,6 +514,12 @@ def meaning_diff(path, old, new, note=""):
             if a["nets"] != b["nets"]:
                 out.append("nets added %s, removed %s" % (sorted(set(b["nets"]) - set(a["nets"])) or "none",
                                                           sorted(set(a["nets"]) - set(b["nets"])) or "none"))
+            ca = _copper_items(hwcommon.parse_sexpr(old.decode("utf-8")))
+            cb = _copper_items(hwcommon.parse_sexpr(new.decode("utf-8")))
+            gone, added = ca - cb, cb - ca
+            if gone or added:       # a track moved at the same count is a change in meaning
+                out.append("copper: %d tracks, arcs or vias added or moved, %d removed or moved"
+                           % (sum(added.values()), sum(gone.values())))
         elif path.endswith(".kicad_sch"):
             a = hwcommon.schematic_summary(hwcommon.parse_sexpr(old.decode("utf-8")))
             b = hwcommon.schematic_summary(hwcommon.parse_sexpr(new.decode("utf-8")))
@@ -507,12 +581,16 @@ class Build:
         self.design = os.path.join(root, "design")
         self.hw, self.hw_rel = hwcommon.kicad_folder(root, self.design)
         self.waivers = waivers
+        self.out_of_sync = []               # DC- passed to fab.py as --out-of-sync
         self.overwrite = overwrite          # path -> DC-
         self.own = Ownership(root)
         for p in keep_hand:
             r = self.own.rows.get(p, {})
             self.own.set(p, "hand", r.get("writer", ""), "")
             print("ownership: %s recorded as hand-owned" % p)
+            if p.endswith(".kicad_pcb") and r.get("writer"):
+                print("    note: %s wrote this board before; fab.py makes no order files from it until a read-back "
+                      "carries the edit into the generator (never overridden)" % r["writer"])
         if keep_hand:
             self.own.save()
         self.sch, self.net = name + ".kicad_sch", name + ".net"
@@ -564,7 +642,7 @@ class Build:
                     old = fresh.get(p)
                     lines.append("    what the generator writes now (run in a temporary copy), compared with "
                                  "the file on disk:")
-                lines += ["    " + l for l in meaning_diff(p, old, disk, self.sandbox_note)]
+                lines += ["    " + l for l in meaning_diff(p, old, disk, self.sandbox_note, self.root)]
             for p in cleared:
                 print("ownership: %s: the generator, run in a temporary copy, now writes the bytes on disk (the edit "
                       "was carried into it); it is recorded as written by %s" % (p, writer))
@@ -639,7 +717,7 @@ class Build:
                              % (p, protected[p]))
                 if generated is not None:
                     lines += ["    what the generator writes now, compared with the file on disk:"]
-                    lines += ["    " + l for l in meaning_diff(p, generated, snap[p])]
+                    lines += ["    " + l for l in meaning_diff(p, generated, snap[p], root=self.root)]
             restored_text = "NOT WRITTEN:\n%s\n%s" % ("\n".join(lines), CHOICES)
         if failure is not None:
             if recorded:
@@ -749,19 +827,9 @@ class Build:
         self.cli("sch", "erc", "--format", "json", "--severity-all", "-o", ERC_REPORT, self.sch)
         with open(os.path.join(self.hw, ERC_REPORT), encoding="utf-8") as f:
             erc = json.load(f)
-        bad = [v for sheet in erc.get("sheets", []) for v in sheet.get("violations", [])]
-        new, seen = [], set()
-        for v in bad:
-            items = [i.get("description", "") for i in v.get("items", [])]
-            hit = erc_hits(expected, v)
-            seen.update(hit)
-            if not hit:
-                new.append(v)
-            print("    %s%s %s: %s (%s)" % ("new: " if expected and not hit else "", v.get("severity"),
-                                            v.get("type"), v.get("description"), "; ".join(items)))
-        gone = [e for e in expected if e not in seen]
-        for e in gone:
-            print('    no longer found: "%s" on %s, %s' % e)
+        bad, new, gone = self.h.erc_review(erc, expected)
+        for line in self.h.erc_lines(bad, new, gone, expected):
+            print("    " + line)
         if not bad and not expected:
             print("ERC: 0 violations")
             return
@@ -787,41 +855,55 @@ class Build:
 
     def stage_bom(self):
         self.cli("sch", "export", "bom", "--fields", ",".join(BOM_FIELDS), "--labels", ",".join(BOM_LABELS),
-                 "--group-by", "Value,Footprint,MPN", "--ref-range-delimiter", "", "-o", self.bom, self.sch)
+                 "--group-by", ",".join(BOM_GROUP), "--ref-range-delimiter", "", "-o", self.bom, self.sch)
         print("    %s written again (an export: never protected; a hand edit to it is lost)" % self.bom)
 
     def stage_board(self):
         self.generator("board", "gen_pcb.py", [self.net, self.pcb] + self.waive_args(), pcbnew_python(self.k))
+        self.stackup_check()
+
+    def stackup_check(self):
+        """The board file's stack-up against design/stackup.csv, the record in force, whenever that file
+        exists: board_check.py stackup, read from the file as saved. A difference stops the build."""
+        if not os.path.isfile(os.path.join(self.design, "stackup.csv")):
+            return
+        board = os.path.join(self.hw, self.pcb)
+        if not os.path.isfile(board):
+            print("--- stack-up: no %s yet, so not compared with design/stackup.csv" % self.pcb)
+            return
+        if not os.path.isfile(os.path.join(HERE, "board_check.py")):
+            raise Stop(2, "design/stackup.csv exists, and the stack-up check needs board_check.py beside build.py "
+                          "(copy the skill scripts again)")
+        self.run([sys.executable, os.path.join(HERE, "board_check.py"), "stackup", "--project", self.root,
+                  "--board", board, "--no-repour"], "stack-up of %s against design/stackup.csv" % self.pcb)
+
+    def checkpoint_problem(self):
+        """Why the board checkpoint is not in force for the board as built (the test fab.py makes), or ""."""
+        board = os.path.join(self.hw, self.pcb)
+        if not os.path.isfile(board):
+            return "there is no %s" % self.pcb
+        try:
+            import board_check
+        except ImportError:
+            raise Stop(2, "the board checkpoint is compared with the board's meaning hash, which needs board_check.py "
+                          "beside build.py (copy the skill scripts again)")
+        try:
+            got = board_check.board_checkpoint_problem(board, self.design)
+        except (board_check.InputError, ValueError, OSError) as e:
+            raise Stop(2, "the board's meaning hash cannot be made: %s" % e)
+        return got[1] if got else ""
 
     def stage_fab(self):
         fab = os.path.join(HERE, "fab.py")          # the skill's own, beside this file
         args = [self.pcb, self.settings["order_folder"]] + list(self.settings["order_options"]) + self.waive_args()
+        for d in self.out_of_sync:
+            args += ["--out-of-sync", d]
         self.run([sys.executable, fab] + args, "fabrication files")
 
 
 CHOICES = ("Choices for the user: 1 keep the edit (build.py --keep-hand PATH); 2 carry the edit into the "
            "generator, rebuild and show the result matches; 3 overwrite it, recorded as a decision "
            "(build.py --overwrite PATH=DC-nnn).")
-
-
-POWER_REF_RE = re.compile(r"#(PWR|FLG)\w*")     # the reference of a power symbol or a power flag
-
-
-def erc_form(text):
-    """An ERC text with the number of every power symbol and power flag reference left out (#PWR104
-    reads as #PWR). Several power symbols sit on one net, and KiCad names any one of them, not the
-    same one in every run."""
-    return POWER_REF_RE.sub(lambda m: "#" + m.group(1), text)
-
-
-def erc_hits(expected, violation):
-    """The expected ERC items, as (text, item, DC-) tuples, that one violation of the ERC report matches:
-    the text is in the violation's description, and the item starts one of its item descriptions.
-    Both sides are compared in erc_form(), so the match does not depend on which power symbol is named."""
-    text = erc_form(violation.get("description", ""))
-    items = [erc_form(i.get("description", "")) for i in violation.get("items", [])]
-    return [e for e in expected if erc_form(e[0]) in text
-            and any(d == erc_form(e[1]) or d.startswith(erc_form(e[1]) + " ") for d in items)]
 
 
 def sanitise_netlist(path):
@@ -944,9 +1026,51 @@ def adopt(root, command=None, rel="hardware"):
     return 0
 
 
+def record(root, paths, writer, checks):
+    """--record: after a run of the project's own build, record each file as script-owned by that
+    command, with its hash on disk. The project checks (design/build.json) run first; with none listed,
+    or one failing, nothing is recorded."""
+    import hwcommon
+    if not writer or not writer.strip():
+        raise Stop(2, "--record needs --writer \"COMMAND\": the command of the project's own build that wrote "
+                      "the files")
+    if not checks:
+        raise Stop(2, "--record runs the project checks first, and %s lists none. List the skill's checks the "
+                      "project runs (sch_check.py, table_check.py, board_check.py through scripts/checks/) in its "
+                      "checks list, then record again. Nothing was recorded." % SETTINGS)
+    files = []
+    for p in paths:
+        rel = os.path.relpath(os.path.abspath(os.path.join(root, p)), root).replace(os.sep, "/")
+        if rel.startswith("../") or not os.path.isfile(os.path.join(root, rel)):
+            raise Stop(2, "--record %s: not a file in the project. Nothing was recorded." % p)
+        files.append(rel)
+    run_checks(root, checks)
+    own = Ownership(root)
+    w = writer.strip()
+    if not w.endswith("(own build)"):
+        w += " (own build)"
+    for rel in files:
+        old = own.rows.get(rel)
+        digest = hwcommon.sha256_file(os.path.join(root, rel))
+        own.set(rel, "script", w, digest)
+        print("ownership: %s recorded as script-owned, writer %s, sha256 %s%s"
+              % (rel, w, digest[:12], "" if old is None else " (was %s, %s)" % (old["owner"], old["writer"] or
+                                                                                "no writer")))
+    own.save()
+    return 0
+
+
 def build(a, want):
     b = Build(a.root, a.name, a.waive, a.overwrite, a.keep_hand, a.settings)
+    b.out_of_sync = list(getattr(a, "out_of_sync", []))
     for s in STAGES:
+        if s == "fab" and s in want and getattr(a, "full", False):
+            why = b.checkpoint_problem()
+            if why:
+                want.remove("fab")
+                print("fab skipped: %s. No order files are written (ST12 comes after the board checkpoint; name the "
+                      "fab stage to run fab.py, which stops too unless the user decides to go on)" % why)
+                continue
         if s in want:
             getattr(b, "stage_" + s)()
 
@@ -959,11 +1083,14 @@ def main(argv=None):
     ap.add_argument("--name")
     ap.add_argument("--twice", action="store_true")
     ap.add_argument("--waive", action="append", default=[], metavar="DC-nnn")
+    ap.add_argument("--out-of-sync", action="append", default=[], metavar="DC-nnn", dest="out_of_sync")
     ap.add_argument("--keep-hand", action="append", default=[], metavar="PATH")
     ap.add_argument("--overwrite", action="append", default=[], metavar="PATH=DC-nnn")
     ap.add_argument("--ignore-lock", action="store_true")
     ap.add_argument("--adopt", action="store_true")
     ap.add_argument("--reproduce", metavar="COMMAND")
+    ap.add_argument("--record", nargs="+", metavar="PATH")
+    ap.add_argument("--writer", metavar="COMMAND")
     a = ap.parse_args(argv)
     a.root = os.path.abspath(a.root)
     design = os.path.join(a.root, "design")
@@ -995,12 +1122,14 @@ def main(argv=None):
         if unknown:
             raise Stop(2, "unknown stage %s; stages: %s checks" % (", ".join(unknown), " ".join(STAGES)))
         want = a.stages or list(STAGES)
+        a.full = not a.stages           # fab only while the board checkpoint is in force for this board
         a.settings = read_settings(a.root)
         overwrite = {}
         for item in a.overwrite:
             path, _, dc = item.partition("=")
             overwrite[path.replace(os.sep, "/")] = dc
-        problems = hwcommon.check_waivers(a.waive + list(overwrite.values()), os.path.join(a.root, "design"))
+        problems = hwcommon.check_waivers(a.waive + a.out_of_sync + list(overwrite.values()),
+                                          os.path.join(a.root, "design"))
         if problems:
             raise Stop(2, "\n".join(problems))
         a.overwrite = overwrite
@@ -1009,10 +1138,19 @@ def main(argv=None):
         locks = lock_files(hw)
         if locks and not a.ignore_lock:
             raise Stop(5, "KiCad lock file found (%s): KiCad may have the project open. Close KiCad without "
-                       "saving, then build again (or pass --ignore-lock if the lock file is stale)."
+                       "saving, then build again. Never remove the lock file; only when the user has said KiCad is "
+                       "closed and the lock file is stale, pass --ignore-lock."
                        % ", ".join(os.path.basename(l) for l in locks))
         if a.reproduce and not a.adopt:
             raise Stop(2, "--reproduce goes with --adopt")
+        if a.writer and not a.record:
+            raise Stop(2, "--writer goes with --record")
+        if a.record:
+            if a.stages or a.adopt:
+                raise Stop(2, "--record runs no stage and no adoption; give only the files and --writer")
+            record(a.root, a.record, a.writer, a.settings["checks"])
+            print("done: record")
+            return 0
         if a.adopt:
             if a.stages:
                 raise Stop(2, "--adopt runs no stage; build afterwards")

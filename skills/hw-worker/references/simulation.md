@@ -2,7 +2,7 @@
 
 How to simulate one module of the schematic and report it. Simulation is a step of the schematic stage (ST5), done module by module, by scripts that can be run again. Read all of this file before a simulation brief.
 
-A simulation brief changes no schematic and no design table. It writes only its report and the module's folder under `sim/`. What it finds goes back as findings and numbered decisions.
+A simulation brief changes no schematic and no other design table. It writes its report and the module's folder under `sim/`, which no other unit writes. A unit that adds a model to `sim/models/`, with its row in `design/sim-models.csv`, or writes a model check's result there, is not read-only: `spice.py` reads models only from `sim/models/`, so the brief names this unit the one writer of both while it runs, and no other unit writes them meanwhile. What it finds goes back as findings and numbered decisions.
 
 ## Contents
 
@@ -48,7 +48,7 @@ The circuit that is simulated is `sim/<module>/<module>.cir`. `spice.py netlist`
 `design/sim-models.csv` maps each simulated part to its model: the model file, the model's name, its kind (maker or stand-in), the order of the model's pins against the symbol's pins, the source, the date fetched, the checksum, the licence, and the model check with its evidence. Columns are in `references/project-files.md`.
 
 - One row per simulated part. `spice.py netlist` stops on a part with no row; add the row, never work round it. Plain resistors, capacitors and inductors with a value and two pins need no row. A connector or a test point does: give it a stand-in that holds nothing. Parts marked not fitted are left out and listed.
-- A part is found by its MPN field, or by its value when it has none. The module's parts are those on its sheet in `design/modules.csv`.
+- A part is found by its MPN field, or by its value when it has none. The module's parts are those on its sheet in `design/modules.csv`; for a module drawn as a frame on one sheet, give its parts as a list (`spice.py netlist --parts`). Never relabel the sheet in a copy to make a module netlist.
 - Pin order is the usual mistake. Take it from the model file's own header and the symbol's pin numbers in `design/pins.csv`, not from memory.
 - The `model` columns of `design/parts.csv` are 3D models. They have nothing to do with this table.
 
@@ -128,8 +128,8 @@ Every power input has a source model that behaves like the real source: its limi
 **Limits.**
 
 - The stand-in is not the firmware. It shows that the control rule can work with typical parts. It says nothing about the real code, its timing or its faults.
-- Every rule, threshold and timing in the stand-in comes from `design/firmware.md` or a decision. The stand-in never invents one. A figure it needs that is missing goes back as a "missing" line (`references/firmware-instructions.md`).
-- What the loop needs from the firmware (the readings, the thresholds, the response time) is reported, so the collector can write it into `design/firmware.md` with its source.
+- Every rule, threshold and timing in the stand-in comes from `firmware/instructions.md` or a decision. The stand-in never invents one. A figure it needs that is missing goes back as a "missing" line (`references/firmware-instructions.md`).
+- What the loop needs from the firmware (the readings, the thresholds, the response time) is reported, so the collector can write it into `firmware/instructions.md` with its source.
 - If the user says no, the path is listed under "Not validated" as "control path closed by firmware, not simulated".
 
 ## Report form

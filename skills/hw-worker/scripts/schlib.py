@@ -46,7 +46,7 @@ What it gives:
     row of design/modules.csv, each drawn by its own module file;
   - drawing helpers: Sheet.midway() puts a two-pin part midway between two points and wires it,
     and Sheet.centre() moves a finished sheet to the middle of the clear area of its page;
-  - the firmware page (firmware_page()): the closing text sheet, written from design/firmware.md,
+  - the firmware page (firmware_page()): the closing text sheet, written from firmware/instructions.md,
     each line with its status;
   - the project file and rule file, through project_settings.write_project;
   - every file written is declared to build.py (through the file named by HWSKILLS_OUTPUTS).
@@ -263,7 +263,7 @@ FIRMWARE_STATUS = (
 
 
 def firmware_line(line):
-    """(tag, problem) of one can: or must: line of design/firmware.md. The tag is DECIDED, NOT DECIDED
+    """(tag, problem) of one can: or must: line of firmware/instructions.md. The tag is DECIDED, NOT DECIDED
     or MISSING; it is None, and the problem says why, when the line is not in the form."""
     if not re.match(r"(can|must):\s*\S", line):
         return None, "is not a heading, a can: line or a must: line"
@@ -956,15 +956,20 @@ class Schematic:
 
     def firmware_page(self, file="firmware.kicad_sch", name="Firmware", at=None, size=(14, 4)):
         """The firmware page: a text sheet, the last sheet of the schematic, written from
-        design/firmware.md. Call it after every other sheet is added. It shows the headings and
+        firmware/instructions.md under the project root (public; the design records need not be, and
+        the page never reads them). Call it after every other sheet is added. It shows the headings and
         every can: and must: line with its status in front (DECIDED, NOT DECIDED or MISSING), and
         a count of each. Nothing is typed here: the text is the file's. A line that is not in the
-        form of design/firmware.md is a violation, named with its line number. The page takes the
+        form of the firmware instructions is a violation, named with its line number. The page takes the
         smallest of A4 to A0 that holds the list. at, size: its box on the top sheet (default:
-        below the other boxes)."""
-        path = os.path.join(self.design, "firmware.md")
+        below the other boxes). A project that still has only design/firmware.md is told to move it."""
+        try:
+            path = hwcommon.firmware_instructions(os.path.dirname(os.path.abspath(self.design)))
+        except hwcommon.ProjectError as e:
+            raise SchematicError("firmware_page(): %s" % e)
+        src = hwcommon.FIRMWARE_FILE
         if not os.path.isfile(path):
-            raise SchematicError("firmware_page(): design/firmware.md is missing; the page is written from it")
+            raise SchematicError("firmware_page(): %s is missing; the page is written from it" % src)
         with open(path, encoding="utf-8") as f:
             source = f.read().splitlines()
         rows, counts = [], {"DECIDED": 0, "NOT DECIDED": 0, "MISSING": 0, None: 0}   # rows: (text, size, pitches)
@@ -981,7 +986,7 @@ class Schematic:
             tag, problem = firmware_line(line)
             counts[tag] += 1
             if problem:
-                self.problems.append("design/firmware.md line %d: the line %s" % (number, problem))
+                self.problems.append("%s line %d: the line %s" % (src, number, problem))
             for piece in textwrap.wrap("[%s] %s" % (tag or "NOT IN THE FORM", line), 200,
                                        subsequent_indent="        ", break_long_words=False,
                                        break_on_hyphens=False):
@@ -997,8 +1002,7 @@ class Schematic:
         last = 5 + 0.75 * sum(r[2] for r in rows)                   # y of the last line, in U
         fits = [p for p in ("A4", "A3", "A2", "A1", "A0") if last * U <= PAPERS[p][1] - TITLE_BLOCK - 4]
         if not fits:
-            raise SchematicError("firmware_page(): design/firmware.md has %d lines, more than one A0 page holds"
-                                 % total)
+            raise SchematicError("firmware_page(): %s has %d lines, more than one A0 page holds" % (src, total))
         if at is None:
             boxes = [s.at[1] + s.size[1] for s in self.sheets if s.parent is self.root]
             at = (10, max(boxes) + 4 if boxes else 10)

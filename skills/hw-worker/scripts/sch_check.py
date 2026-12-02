@@ -15,7 +15,9 @@ Pass or fail (exit 1 on a fail):
   pins         symbol pins, footprint pads and netlist against design/pins.csv; MPN of the rows
                against the part; used function among the pin's functions; hidden and power pins
                listed, none joining a net the table does not show; parts with pins that can be wrong
-               and no rows; unconfirmed rows by designator (listed, not a fail).
+               and no rows; unconfirmed rows by designator (listed, not a fail). A stacked pin, one
+               symbol pin on several pads ("[1,9]", "[1-2,27,38-55]", as KiCad 10 writes it), stands
+               for each of its pads, in the symbol and in a pins.csv row.
                --import st --data PATH --designator REF [--write]: ST's open pin data (the
                STM32_open_pin_data files, mcu/<RefName>.xml, BSD-3-Clause), compared with the rows,
                or written as new unconfirmed rows with --write. Other families: the datasheet pin
@@ -43,6 +45,12 @@ Pass or fail (exit 1 on a fail):
                only. A sheet that holds text only is no module. A table net that is drawn with part
                pins on it, and is no net of its own in the netlist, fails: it is joined to another net,
                which is named. A table net on labels with no part pin yet, or on no label, is a note.
+               Modules drawn as frames (rectangles) on one sheet: the module's sheet is
+               "frame:<title>", the title being the first text inside the frame (or the part of it
+               before ":"), and its ref_block may be empty. A part belongs to the smallest frame it
+               is drawn in; a part outside every frame, a frame with parts that no row names, and a
+               row whose frame is not drawn fail. A sheet with frames is held to neither the
+               one-sheet nor the top-sheet rule. --probe does not take frames.
                --probe: in a copy under .hwtmp/ (removed afterwards), a test point goes on every
                hierarchical label, so the nets are followed on a skeleton with no parts; then one net
                is cut in the copy, and the check must fail on it. Needs kicad-cli.
@@ -75,7 +83,10 @@ Numbers (never pass or fail):
                is taken at its highest), else from net names (+3V3 is 3.3 V).
   railcap      total capacitance between each supply net and ground.
   netload      resistor load on each rail and each driven net, summed by sheet and in total, with the
-               share of --budget NET=AMPS; a share above --level PERCENT (default 80) is marked.
+               share of --budget NET=AMPS; a share above --level PERCENT (default 80) is marked. A
+               resistor whose other net holds input pins only (no transistor base) is no load, and
+               is listed apart.
+               A value with a voltage rating after it ("4.7u 100V", "100n/50V") is read.
                Supply currents of ICs and transistors are in no table and are not counted.
 
 Exit codes: 0 pass or list printed; 1 a pass/fail check or a review-list line failed; 2 missing or
@@ -109,6 +120,7 @@ RAIL_RE = re.compile(r"(?:^|[^A-Za-z0-9])\+?(\d+)V(\d*)(?:$|[^A-Za-z0-9])|^\+?(\
 WITH_PINS_RE = re.compile(r"^(U|IC|J|P|CN|X|D|LED|Q|T|K|SW|Y|M)\d", re.IGNORECASE)
 EXPOSED_RE = re.compile(r"^(J|P|CN|X|SW|S|BTN|H|MH|ANT|AE)\d", re.IGNORECASE)
 SERIES_RE = re.compile(r"^(R|L|FB|F|FL)\d", re.IGNORECASE)
+TRANSISTOR_RE = re.compile(r"^(Q|T)\d", re.IGNORECASE)
 DEBUG_SIGNALS = ("SWDIO", "SWCLK", "SWO", "JTMS", "JTCK", "JTDI", "JTDO", "NJTRST", "TMS", "TCK", "TDI", "TDO",
                  "TRACESWO", "SWDCLK")
 GENERIC_FUNCTIONS = ("", "GPIO", "GPIO_INPUT", "GPIO_OUTPUT", "GPIO_EXTI", "INPUT", "OUTPUT", "UNUSED", "NOT USED",
@@ -131,9 +143,31 @@ def is_ground(net):
     return bool(GROUND_RE.match(hwcommon.net_key(net).split("/")[-1]))
 
 
+STACKED_RE = re.compile(r"^\[([^\]]+)\]$")
+
+
+def pin_numbers(number):
+    """The pad numbers a symbol pin stands for. KiCad 10 writes a stacked pin, one symbol pin on several
+    pads, as "[1,9]" or "[1-2,27,38-55]"; the netlist lists each pad. Any other number stands for itself."""
+    m = STACKED_RE.match((number or "").strip())
+    if not m:
+        return [number]
+    out = []
+    for part in m.group(1).split(","):
+        part = part.strip()
+        r = re.fullmatch(r"(\d+)\s*-\s*(\d+)", part)
+        if r and int(r.group(1)) <= int(r.group(2)):
+            out += [str(i) for i in range(int(r.group(1)), int(r.group(2)) + 1)]
+        elif part:
+            out.append(part)
+    return out
+
+
 def parse_value(text, unit):
-    """A component value in base units (ohms or farads): 10k, 4k7, 4.7u, 100nF/50V, 0R. None if unreadable."""
-    t = (text or "").replace("µ", "u").replace("μ", "u").replace(" ", "")
+    """A component value in base units (ohms or farads): 10k, 4k7, 4.7u, 100nF/50V, 4.7u 100V, 0R. A
+    voltage rating after the value is left out. None if unreadable."""
+    t = re.sub(r"[\s/,]+\d+(?:\.\d+)?\s*V\b.*$", "", (text or "").strip(), flags=re.IGNORECASE)
+    t = t.replace("µ", "u").replace("μ", "u").replace(" ", "")
     m = re.match(r"^(\d+(?:\.\d+)?)([pnumkKMGR]?)(\d*)", t)
     if not m:
         return None
@@ -196,7 +230,8 @@ class Design:
                 self.parts[ref] = row
         self.rows = {}
         for row in self.pins:
-            self.rows.setdefault(row["designator"], {})[row["pin"]] = row
+            for num in pin_numbers(row["pin"]):        # a row for a stacked pin covers each of its pads
+                self.rows.setdefault(row["designator"], {})[num] = row
         self.rails, self.table_rails, self.rails_unread = {}, {}, []
         self._read_rails(os.path.join(d, "rails.csv"))
 
@@ -233,14 +268,14 @@ class Design:
             pins = []
             for unit in hwcommon.find(hwcommon.first(c, "units", []), "unit"):
                 for pin in hwcommon.find(hwcommon.first(unit, "pins", []), "pin"):
-                    pins.append(hwcommon.value(pin, "num"))
+                    pins += pin_numbers(hwcommon.value(pin, "num"))
             self.comps[ref]["libsource"] = (hwcommon.value(src, "lib"), hwcommon.value(src, "part"))
             self.comps[ref]["pins"] = pins
         for lp in hwcommon.find(hwcommon.first(root, "libparts", []), "libpart"):
             key = (hwcommon.value(lp, "lib"), hwcommon.value(lp, "part"))
-            self.libparts[key] = dict((hwcommon.value(pin, "num"), (hwcommon.value(pin, "name"),
-                                                                    hwcommon.value(pin, "type")))
-                                      for pin in hwcommon.find(hwcommon.first(lp, "pins", []), "pin"))
+            self.libparts[key] = dict((num, (hwcommon.value(pin, "name"), hwcommon.value(pin, "type")))
+                                      for pin in hwcommon.find(hwcommon.first(lp, "pins", []), "pin")
+                                      for num in pin_numbers(hwcommon.value(pin, "num")))
 
     def _read_schematic(self, path, seen=None):
         """Placed symbols with their library symbol's pins: ref -> {lib_id, fields, pins {num: (name, type, hidden)}}."""
@@ -283,7 +318,8 @@ class Design:
                 if child[0] == "pin" and len(child) > 2 and not isinstance(child[1], list):
                     hidden = "hide" in [x for x in child if not isinstance(x, list)] or \
                         hwcommon.value(child, "hide") == "yes"
-                    pins[hwcommon.value(child, "number")] = (hwcommon.value(child, "name"), str(child[1]), hidden)
+                    for num in pin_numbers(hwcommon.value(child, "number")):
+                        pins[num] = (hwcommon.value(child, "name"), str(child[1]), hidden)
                 elif child[0] == "symbol":
                     walk(child)
         walk(node)
@@ -1194,11 +1230,16 @@ def lib_symbol(libs, lib_id, unit, depth=0):
     return info
 
 
+def in_box(pt, box):
+    return box[0] <= pt[0] <= box[2] and box[1] <= pt[1] <= box[3]
+
+
 def read_drawing(root_path):
     """The sheets of a drawing, the top sheet first. Each sheet is a dict: file, rel (its path from the
     top sheet's folder), name, inst (its instance path), index, symbols, wires, junctions, labels, boxes
-    (the sheets drawn on it), texts, bus (True when it holds a bus). A sheet file drawn twice is refused:
-    these checks read one sheet per file."""
+    (the sheets drawn on it), texts, bus (True when it holds a bus), frames (the rectangles drawn on the
+    sheet itself, each {"box": (x0, y0, x1, y1), "title": the first text inside it, top first, then
+    left first}). A sheet file drawn twice is refused: these checks read one sheet per file."""
     sheets, seen = [], set()
     base = os.path.dirname(os.path.abspath(root_path))
 
@@ -1271,6 +1312,15 @@ def read_drawing(root_path):
                 if not hidden:
                     sh["texts"].append({"text": str(n[1]).replace("\\n", "\n"), "at": (x, y), "angle": ang,
                                         "size": size, "just": just})
+        sh["frames"] = []
+        for n in hwcommon.find(root, "rectangle"):
+            a, b = hwcommon.first(n, "start"), hwcommon.first(n, "end")
+            if not a or not b or len(a) < 3 or len(b) < 3:
+                continue
+            x0, y0, x1, y1 = hwcommon.num(a[1]), hwcommon.num(a[2]), hwcommon.num(b[1]), hwcommon.num(b[2])
+            box = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+            inside = sorted((t for t in sh["texts"] if in_box(t["at"], box)), key=lambda t: (t["at"][1], t["at"][0]))
+            sh["frames"].append({"box": box, "title": inside[0]["text"].split("\n")[0].strip() if inside else ""})
         kids = []
         for b in hwcommon.find(root, "sheet"):
             props = {}
@@ -1870,21 +1920,33 @@ def probe_modules(d, cli, out, mnets, ref_module, module_of, rail_keys):
     return fails
 
 
+FRAME_PREFIX = "frame:"         # modules.csv sheet "frame:<title>": a module drawn as a frame on one sheet
+
+
+def frame_module_found(frame, titles):
+    """The title that names a frame: the same text, or the text before its ":" ("PROCESSOR" names the
+    frame titled "PROCESSOR: <part>"), case ignored. None when no title does."""
+    for t in titles:
+        if t.lower() == frame or t.split(":")[0].strip().lower() == frame:
+            return t
+    return None
+
+
+def frame_module(title, by_frame):
+    """The module whose frame:<name> row names this frame title, or None."""
+    low = (title or "").strip().lower()
+    return by_frame.get(low) or by_frame.get(low.split(":")[0].strip())
+
+
 def cmd_modules(d, a, out):
     mods = own_table(d, "modules.csv")
     mnets = own_table(d, "module-nets.csv")
     rails = own_table(d, "rails.csv", needed=False)
     seps = own_table(d, "separate-nets.csv", needed=False)
-    cli = None
-    if a.probe:
-        cli = find_cli()
-        if not cli:
-            raise InputError("modules --probe needs kicad-cli to export the netlist of its copy, and kicad-cli "
-                             "was not found")
     sheets = drawing(d)[0]
     fails = []
     # the tables
-    blocks, by_sheet, names = {}, {}, set()
+    blocks, by_sheet, names, by_frame = {}, {}, set(), {}
     for r in mods:
         where = "design/modules.csv line %d" % r["_line"]
         if not r["module"] or not r["sheet"]:
@@ -1895,7 +1957,17 @@ def cmd_modules(d, a, out):
             continue
         names.add(r["module"])
         sheet = r["sheet"].replace("\\", "/")
-        if sheet in by_sheet:
+        frame = sheet[len(FRAME_PREFIX):].strip() if sheet.lower().startswith(FRAME_PREFIX) else None
+        if frame is not None:
+            if not frame:
+                fails.append("%s: sheet %r names no frame; write frame:<the frame's title>" % (where, r["sheet"]))
+            elif frame.lower() in by_frame:
+                fails.append("%s: frame %s is already the frame of module %s" % (where, frame, by_frame[frame.lower()]))
+            else:
+                by_frame[frame.lower()] = r["module"]
+            if not r["ref_block"].strip():
+                continue                                # a frame module may leave its designators unblocked
+        elif sheet in by_sheet:
             fails.append("%s: sheet %s is already the sheet of module %s" % (where, sheet, by_sheet[sheet]))
         else:
             by_sheet[sheet] = r["module"]
@@ -1928,9 +2000,44 @@ def cmd_modules(d, a, out):
                 fails.append("%s: net %s names module %s, which is not in design/modules.csv" % (where, key, m))
         if len(set(listed)) < 2:
             fails.append("%s: net %s lists fewer than two modules" % (where, key))
-    # one sheet per module, and nothing but the module boxes on the top sheet
-    module_of = {}
+    # one sheet per module, and nothing but the module boxes on the top sheet; or, on a sheet drawn in
+    # frames, one frame per module
+    framed = [sh for sh in sheets if sh["frames"]] if by_frame else []
+    if framed and a.probe:
+        raise InputError("modules --probe puts test points on the hierarchical labels between sheets; modules "
+                         "drawn as frames on one sheet have none to probe (run modules without --probe)")
+    cli = None
+    if a.probe:
+        cli = find_cli()
+        if not cli:
+            raise InputError("modules --probe needs kicad-cli to export the netlist of its copy, and kicad-cli "
+                             "was not found")
+    module_of, frame_ref, frame_seen = {}, {}, set()
+    for sh in framed:
+        for s in parts_drawn([sh]):
+            holding = sorted((f for f in sh["frames"] if in_box(s["at"], f["box"])),
+                             key=lambda f: (f["box"][2] - f["box"][0]) * (f["box"][3] - f["box"][1]))
+            if not holding:
+                fails.append("%s: %s at (%g, %g) is outside every frame; a part belongs to the module of the "
+                             "frame it is drawn in" % (sh["rel"], s["ref"], s["at"][0], s["at"][1]))
+                continue
+            module = frame_module(holding[0]["title"], by_frame)
+            if module is None:
+                fails.append("%s: %s is in frame %r, which no row of design/modules.csv names (frame:<title>)"
+                             % (sh["rel"], s["ref"], holding[0]["title"]))
+                continue
+            frame_seen.add(module)
+            frame_ref[s["ref"]] = module
+    for frame, module in sorted(by_frame.items(), key=lambda kv: kv[1]):
+        titles = [f["title"] for sh in framed for f in sh["frames"]]
+        if frame_module_found(frame, titles) is None:
+            fails.append("module %s: no frame titled %s in the drawing" % (module, frame))
+        elif module not in frame_seen:
+            out("module %s: frame %s holds no part yet" % (module, frame))
+    framed_index = set(sh["index"] for sh in framed)
     for sh in sheets[1:]:
+        if sh["index"] in framed_index:
+            continue
         if sh["rel"] in by_sheet:
             module_of[sh["index"]] = by_sheet[sh["rel"]]
         elif not (sh["symbols"] or sh["wires"] or sh["labels"] or sh["boxes"]):
@@ -1942,14 +2049,16 @@ def cmd_modules(d, a, out):
         if sheet not in drawn:
             fails.append("module %s: sheet %s is not in the drawing" % (module, sheet))
     held = [s["ref"] if not s["power"] else "power symbol %s" % s["value"] for s in sheets[0]["symbols"]]
-    if held:
+    if held and 0 not in framed_index:
         fails.append("top sheet %s holds %s; it may hold only the module boxes and the nets between them"
                      % (sheets[0]["rel"], ", ".join(sorted(set(held)))))
     # designators in the module's block, for every prefix
     ref_module = {}
-    for sh in sheets[1:]:
-        module = module_of.get(sh["index"])
+    for sh in sheets:
+        if sh["index"] == 0 and sh["index"] not in framed_index:
+            continue
         for s in parts_drawn([sh]):
+            module = frame_ref.get(s["ref"]) if sh["index"] in framed_index else module_of.get(sh["index"])
             if module is None:
                 continue
             ref_module[s["ref"]] = module
@@ -1961,7 +2070,9 @@ def cmd_modules(d, a, out):
                 fails.append("%s: %s has no number; module %s uses the block %d-%d" % (sh["rel"], s["ref"], module, lo, hi))
             elif not lo <= int(m.group(1)) <= hi:
                 fails.append("%s: %s is outside the block %d-%d of module %s" % (sh["rel"], s["ref"], lo, hi, module))
-    out("modules: %d; sheets drawn under the top sheet: %d; parts: %d" % (len(names), len(sheets) - 1, len(ref_module)))
+    out("modules: %d; sheets drawn under the top sheet: %d; parts: %d%s" % (
+        len(names), len(sheets) - 1, len(ref_module),
+        "; modules drawn as frames: %d on %s" % (len(by_frame), ", ".join(sh["rel"] for sh in framed)) if framed else ""))
     # nets between modules
     if a.probe:
         fails += probe_modules(d, cli, out, mnets, ref_module, module_of, rail_keys)
@@ -2214,8 +2325,17 @@ def load_text(per_sheet):
     return "; ".join(bits), firm, upto
 
 
+def into_input(d, ref, other):
+    """True when the resistor's other net holds input pins only (besides the resistor), none of them a
+    transistor's: a resistor into a logic input carries no steady current, so it is no load. A
+    transistor base is drawn as an input too, and does draw current."""
+    nodes = [(r, p, t) for r, p, _, t in d.nets.get(other, []) if r != ref]
+    return bool(nodes) and all(t == "input" and not TRANSISTOR_RE.match(r) for r, _, t in nodes)
+
+
 def cmd_netload(d, a, out):
     budgets = {}
+    series = set()
     for item in a.budget:
         net, sep, amps = item.partition("=")
         try:
@@ -2247,6 +2367,9 @@ def cmd_netload(d, a, out):
             n1, n2 = d.two_pin(ref)
             other = n2 if n1 == net else n1
             if not r or not other or other == net:
+                continue
+            if into_input(d, ref, other):
+                series.add("%s (into %s)" % (ref, other))
                 continue
             slot = per.setdefault(sheet_of.get(ref, "sheet not known"), [0.0, 0.0])
             vo = d.voltage(other)
@@ -2295,12 +2418,17 @@ def cmd_netload(d, a, out):
             other = n2 if n1 == net else n1
             if not r or not other or other == net:
                 continue
+            if into_input(d, load, other):
+                series.add("%s (into %s)" % (load, other))
+                continue
             vo = d.voltage(other)
             per.setdefault(sheet_of.get(load, "sheet not known"), [0.0, 0.0])[1] += (
                 v if vo is None else max(abs(v - vo), abs(vo))) / r
         text, _, upto = load_text(per)
         limit = "; current_limit in pins.csv: %s" % row["current_limit"] if row.get("current_limit") else ""
         out("  %s (%s, %g V): %s; total up to %s%s" % (net, who, v, text, fmt_si(upto, "A"), limit))
+    if series:
+        out("resistors into inputs only, not counted as a load: %s" % ", ".join(sorted(series)))
     out("supply currents of ICs and transistors are in no table: add them from the datasheets by hand")
     return []
 

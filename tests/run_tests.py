@@ -44,6 +44,8 @@ TEXT_EXT = {".md", ".json", ".toml", ".py", ".txt", ".yml", ".yaml", ".csv", ".s
 TEXT_NAMES = {".gitignore", ".gitattributes"}
 SKIP_DIRS = {".git", WORKING_DIR, "__pycache__"}
 SKIP_FILES = {".DS_Store"}
+# Local tool settings in a working copy: git-ignored, never committed or shipped.
+SKIP_PATHS = {".claude/settings.local.json"}
 
 KICAD_EXT = {".kicad_pro", ".kicad_sch", ".kicad_pcb", ".kicad_prl", ".kicad_dru", ".kicad_mod", ".kicad_sym"}
 TEST_PROJECT_DIRS = {"hand", "known-answer", "trial", "results"}
@@ -115,7 +117,7 @@ def shipped_files(root):
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
-            if name in SKIP_FILES:
+            if name in SKIP_FILES or rel(root, os.path.join(dirpath, name)) in SKIP_PATHS:
                 continue
             out.append(os.path.join(dirpath, name))
     return out
@@ -581,6 +583,86 @@ def check_summary_block(root):
         failures.append("a summary block has no %s marker" % SUMMARY_END)
     if b and w and b != w:
         failures.append("the summary blocks in briefs.md and hw-worker/SKILL.md differ")
+    return failures, None
+
+
+def worker_mode_names(root):
+    """The '### ' headings of section '## 4 Modes' in the worker skill, lower case."""
+    path = os.path.join(root, "skills/hw-worker/SKILL.md")
+    names, inside = set(), False
+    for line in read(path).splitlines():
+        if line.startswith("## "):
+            inside = line.startswith("## 4 Modes")
+        elif inside and line.startswith("### "):
+            names.add(line[4:].strip().lower())
+    return names
+
+
+def template_mode_names(root):
+    """The modes on the 'Mode:' line of the brief template, lower case, perspectives in brackets dropped."""
+    path = os.path.join(root, "skills/hw-coordinator/references/briefs.md")
+    for line in read(path).splitlines():
+        if line.startswith("Mode: "):
+            return {m.strip().lower() for m in re.sub(r"\(.*?\)", "", line[6:]).split("|") if m.strip()}
+    return None
+
+
+def check_modes_match(root):
+    """Every mode the brief template offers has a section in the worker skill, and the other way round."""
+    if not os.path.isfile(os.path.join(root, "skills/hw-coordinator/references/briefs.md")):
+        return [], "references/briefs.md is not written yet"
+    w, t = worker_mode_names(root), template_mode_names(root)
+    if t is None:
+        return ["briefs.md has no 'Mode:' line in its brief template"], None
+    failures = []
+    if t - w:
+        failures.append("modes in the brief template with no section in hw-worker/SKILL.md section 4: %s"
+                        % ", ".join(sorted(t - w)))
+    if w - t:
+        failures.append("sections in hw-worker/SKILL.md section 4 missing from the template's Mode line: %s"
+                        % ", ".join(sorted(w - t)))
+    return failures, None
+
+
+BLIND_WITHHELD = ("decisions.md", "user-rules.md", "status.md", "compliance.csv", "constraints.csv",
+                  "rule file", "project file")
+
+
+def check_blind_inputs(root):
+    """A blind review is given none of the designer's reasoning. The input rows in review.md name no
+    withheld file among what the reviewer gets, the blind board row withholds the rule-bearing files,
+    and the worker skill's Blind review section points to review.md instead of listing inputs itself."""
+    review = os.path.join(root, "skills/hw-worker/references/review.md")
+    worker = os.path.join(root, "skills/hw-worker/SKILL.md")
+    if not os.path.isfile(review):
+        return [], "hw-worker/references/review.md is not written yet"
+    failures = []
+    rows = [l for l in read(review).splitlines() if l.startswith("| Blind ")]
+    if len(rows) < 2:
+        failures.append("review.md: expected a Blind schematic and a Blind board row in its Inputs table")
+    for row in rows:
+        given = re.split(r"\b(?:Not|not|Nothing|nor)\b", row, maxsplit=1)[0]
+        for name in BLIND_WITHHELD:
+            if name in given:
+                failures.append("review.md: a blind row gives the reviewer %r: %s" % (name, row[:60]))
+    board = [r for r in rows if r.startswith("| Blind board")]
+    for name in ("compliance.csv", "constraints.csv", "rule", "project file"):
+        if board and name not in board[0]:
+            failures.append("review.md: the blind board row no longer withholds %r" % name)
+    section, inside = [], False
+    for line in read(worker).splitlines():
+        if line.startswith("### ") or line.startswith("## "):
+            inside = line.strip() == "### Blind review"
+        elif inside:
+            section.append(line)
+    text = "\n".join(section)
+    if not text:
+        failures.append("hw-worker/SKILL.md has no '### Blind review' section")
+    elif "references/review.md" not in text:
+        failures.append("hw-worker/SKILL.md Blind review does not point to references/review.md for its inputs")
+    for name in BLIND_WITHHELD:
+        if name in text:
+            failures.append("hw-worker/SKILL.md Blind review names %r; its inputs live in review.md" % name)
     return failures, None
 
 
@@ -1088,6 +1170,27 @@ def ownership(ctx, proj):
     return dict((r["path"], r) for r in ctx.h.read_table(os.path.join(proj, "design", "ownership.csv")))
 
 
+def checkpoint_board(ctx, proj, board, extra="2026-01-02 DC-001"):
+    """Record the board checkpoint for this board, as the coordinator does after the user agrees it: the item
+    "board checkpoint board:<hash> <extra>" on the 'Checkpoints:' line of design/status.md, replacing any
+    earlier board checkpoint item. The hash is the board's meaning hash as it is now. Returns the hash."""
+    bc = ctx.module("board_check", "board_check_hash")
+    digest = bc.meaning_hash(board)[:ctx.h.BOARD_HASH_LEN]
+    status = os.path.join(proj, "design", "status.md")
+    lines = fread(status).splitlines() if os.path.isfile(status) else []
+    item = ("board checkpoint board:%s %s" % (digest, extra)).strip()
+    for i, line in enumerate(lines):
+        if line.startswith("Checkpoints:"):
+            kept = [x.strip() for x in line[len("Checkpoints:"):].split(";")
+                    if x.strip() and not x.strip().lower().startswith("board checkpoint")]
+            lines[i] = "Checkpoints: " + "; ".join(kept + [item])
+            break
+    else:
+        lines.append("Checkpoints: " + item)
+    fwrite(status, "\n".join(lines) + "\n")
+    return digest
+
+
 SCH = "hardware/fixture.kicad_sch"
 
 
@@ -1364,13 +1467,19 @@ def test_kicad_build_twice(ctx):
     f = []
     with tempfile.TemporaryDirectory() as tmp:
         proj = ctx.fx.make_project(os.path.join(tmp, "clean"))
+        # a full build before the board checkpoint writes no order files; the user agrees it on the board as built
+        if not expect_run(f, "build.py before the board checkpoint", build_run(proj), 0,
+                          "fab skipped: the board checkpoint is not recorded", "done: sch erc netlist bom board"):
+            return f
+        checkpoint_board(ctx, proj, os.path.join(proj, "hardware", "fixture.kicad_pcb"))
         if not expect_run(f, "build.py --twice", build_run(proj, "--twice"), 0, "ERC: 0 violations",
                           "DRC (zones poured again, board not saved): 0 violations, 0 unconnected, 0 parity items",
                           "Consistency (FB-01): pass", "repeatable: "):
             return f
         out = os.path.join(proj, "hardware", "fab")
         want = {"fixture_gerbers.zip", "bom.csv", "placement.csv", "not_fitted.csv", "assembler_bom.csv",
-                "assembler_cpl.csv", "assembler_not_fitted.csv", "hand_assembly.csv"}
+                "assembler_cpl.csv", "assembler_not_fitted.csv", "hand_assembly.csv", "ORDER_NOTES.md",
+                "fixture_assembly.pdf"}
         expect(f, set(os.listdir(out)) == want, "order folder holds %s" % sorted(os.listdir(out)))
         with zipfile.ZipFile(os.path.join(out, "fixture_gerbers.zip")) as z:
             names = z.namelist()
@@ -1403,8 +1512,9 @@ def test_kicad_build_twice(ctx):
         # A hand edit of the board, found through the generator run in a temporary copy.
         text = fread(pcb)
         fwrite(pcb, text.replace("(at 110 105)", "(at 111 105)", 1))
+        # (board_check.py is beside build.py, as the setup copy puts it, so the difference is compare's)
         expect_run(f, "build board after a hand edit of the board", build_run(proj, "board"), 3,
-                   "footprint R1 x: 110.0 -> 111.0")
+                   "footprint R1: only in A: (at 110.0 105.0)", "footprint R1: only in B: (at 111.0 105.0)")
         expect(f, "(at 111 105)" in fread(pcb), "the hand-edited board was overwritten")
     return f
 
@@ -1415,13 +1525,16 @@ def test_kicad_fault_and_waiver(ctx):
     with tempfile.TemporaryDirectory() as tmp:
         proj = ctx.fx.make_project(os.path.join(tmp, "fault"), fault="thin_track")
         out = os.path.join(proj, "hardware", "fab")
+        expect_run(f, "build.py before the board checkpoint", build_run(proj), 0, "fab skipped: ")
+        checkpoint_board(ctx, proj, os.path.join(proj, "hardware", "fixture.kicad_pcb"))
         expect_run(f, "build.py with a seeded thin track", build_run(proj), 1, "track_width", "Nothing written")
         expect(f, not os.path.exists(out), "files were written despite the violation")
         expect_run(f, "fab with an unrecorded waiver", build_run(proj, "fab", "--waive", "DC-999"), 2,
                    "not in design/decisions.md")
-        expect_run(f, "fab with the recorded waiver", build_run(proj, "fab", "--waive", "DC-001"), 0,
-                   "WAIVED by DC-001", "Consistency (FB-01): pass")
-        expect(f, os.path.isfile(os.path.join(out, "fixture_gerbers.zip")), "no Gerber zip after the waiver")
+        # a DRC item is accepted one by one in design/drc-accepted.csv, never by a run-wide waiver
+        expect_run(f, "fab with a recorded waiver over a DRC item", build_run(proj, "fab", "--waive", "DC-001"), 1,
+                   "track_width", "neither --waive nor --out-of-sync passes a DRC item")
+        expect(f, not os.path.exists(out), "files were written under a run-wide waiver of a DRC item")
     return f
 
 
@@ -1677,9 +1790,13 @@ def test_kicad_lib_build(ctx):
         if not expect_run(f, "library fixture build.py --twice", res, 0, "ERC: 0 violations",
                           "wrote libfix.kicad_sch: 2 sheets, 7 symbols",
                           "DRC in place, zones poured again and saved: 0 violations, 0 unconnected, 0 parity items",
-                          "silk labels: 0.80 mm high, 7 of 7 placed", "Consistency (FB-01): pass", "repeatable: "):
+                          "silk labels: 0.80 mm high, 7 of 7 placed", "fab skipped: ", "repeatable: "):
             return f
         hw = os.path.join(proj, "hardware")
+        # the order files once the board checkpoint is recorded for the board as built
+        checkpoint_board(ctx, proj, os.path.join(hw, "libfix.kicad_pcb"))
+        res = run([sys.executable, os.path.join(proj, SK, "build.py"), "fab", "--twice"], cwd=proj, env=env)
+        expect_run(f, "library fixture order files, twice", res, 0, "Consistency (FB-01): pass", "repeatable: ")
         comps, nets = ctx.h.read_netlist(os.path.join(hw, "libfix.net"))
         want = {"/Power/VIN": ["C1.1", "J1.1", "U1.3"], "SENSE": ["J1.2", "R2.2"],
                 "+3V3": ["C2.1", "R1.1", "R2.1", "U1.2"], "GND": ["C1.2", "C2.2", "D1.1", "J1.3", "U1.1"]}
@@ -1732,7 +1849,8 @@ def test_kicad_lib_build(ctx):
             fwrite(pcb2, edited)
             expect_run(f, "build board after a hand edit of the generated board",
                        run([sys.executable, os.path.join(proj2, SK, "build.py"), "board"], cwd=proj2, env=env), 3,
-                       "NOT WRITTEN", "x: %s -> %s" % (float(m.group(1)), float(m.group(1)) + 1))
+                       "NOT WRITTEN", "only in A: (at %r " % float(m.group(1)),
+                       "only in B: (at %r " % round(float("%g" % (float(m.group(1)) + 1)), 9))
             expect(f, fread(pcb2) == edited, "the hand-edited generated board was overwritten")
         # Adopting it as an existing project, with its own schematic generator as the writer (item 7).
         proj3 = os.path.join(tmp, "lib3")
@@ -1917,6 +2035,7 @@ def test_kicad_hand_project(ctx):
                            mpn=fl.get("MPN", ""), supplier=fl.get("Supplier", ""), supplier_pn=fl.get("Supplier PN", ""))
                 lines.append(",".join('"%s"' % row[c] if "," in row[c] else row[c] for c in cols))
             fwrite(os.path.join(rproj, "design", "parts.csv"), "\n".join(lines) + "\n")
+            checkpoint_board(ctx, rproj, os.path.join(rproj, "hardware", board))
             res = run([sys.executable, os.path.join(ctx.scripts, "fab.py"), os.path.join(rproj, "hardware", board),
                        os.path.join(rproj, "hardware", "fab"), "--date", "2026-01-02"])
             expect_run(f, "fab.py on the routed hand board", res, 0, "0 violations, 0 unconnected",
@@ -2325,9 +2444,16 @@ def test_adopt_own_layout(ctx):
                "a second adoption changed status.md")
         expect_run(f, "sch_check all, files in the root", chk(ctx, "sch_check.py", "all", "--project", proj), 0,
                    "pins: pass", "powerup: pass", "J2.2: net /SWDIO; series: none; protection: NONE; reaches: U2.8")
+        fwrite(os.path.join(proj, "design", "board-definition.csv"), "item,value,source,note\n" + "".join(
+            '%s,"%s",from user,\n' % r for r in (
+                ("size", "40 x 30 mm"), ("assembly_sides", "top"), ("layers", "2"), ("thickness", "1.6 mm"),
+                ("copper_weight", "1 oz"), ("surface_finish", "HASL"), ("layer_use", "both signals and ground"),
+                ("power_widths", "none: no rail above 100 mA"), ("ground_plan", "one ground"),
+                ("via_plan", "0.6/0.3 mm tented"), ("quality_class", "IPC class 2"), ("copper_fill", "ground fill"),
+                ("outline", "rectangle"), ("mounting_holes", "none"), ("heat", "none"))))
         res = chk(ctx, "table_check.py", "all", "--project", proj, "--today", "2026-01-10")
         expect_run(f, "table_check all, files in the root", res, 0, "compliance: pass", "constraints: pass",
-                   "fabcap: pass", "parts: pass", "suppress: pass", "stale: pass", "text: pass", "writers: pass",
+                   "fabcap: pass", "boarddef: pass", "parts: pass", "suppress: pass", "stale: pass", "text: pass", "writers: pass",
                    "design files with no ownership row (hand-owned): 0")
         expect(f, "not run" not in res[1], "a check did not run with the files in the root")
         expect_run(f, "board_check, files in the root", chk(ctx, "board_check.py", "--project", proj, "--no-repour"),
@@ -2393,7 +2519,7 @@ def test_check_hb7_tables(ctx):
         res = chk(ctx, tc, "all", "--project", gone, "--today", "2026-01-10")
         expect_run(f, "all with three tables missing", res, 0, "design/compliance.csv not present, check not run",
                    "compliance: not run", "fabcap: not run", "findings: not run",
-                   "not run (input not present): compliance, fabcap, findings")
+                   "not run (input not present): compliance, fabcap, boarddef, findings")
         expect(f, "compliance: pass" not in res[1] and "findings: pass" not in res[1],
                "a missing table still passes silently")
         res = chk(ctx, tc, "all", "--project", gone, "--today", "2026-01-10", "--stage", "ST6")
@@ -2957,7 +3083,105 @@ SCRIPT_TESTS += [
 ]
 
 
+def test_check_boarddef(ctx):
+    """table_check boarddef: items due by checkpoint, sources, cross-checks with the stack-up and the
+    constraints, and a board-only footprint joined to a net."""
+    f = []
+    tc = "table_check.py"
+    full = [("size", "50 x 30 mm rectangle, 1500 mm2", "from user"), ("assembly_sides", "one side, top", "DC-001"),
+            ("layers", "2", "DC-001"), ("thickness", "1.6 mm", "DC-001"), ("copper_weight", "1 oz outer", "DC-001"),
+            ("surface_finish", "ENIG, for the 0.4 mm pitch QFN", "DC-001"),
+            ("layer_use", "top signals, bottom ground", "DC-001"), ("power_widths", "CN-900", "DC-001"),
+            ("ground_plan", "one ground", "DC-001"), ("via_plan", "0.6/0.3 mm, tented, no via-in-pad", "DC-001"),
+            ("quality_class", "IPC class 2", "DC-001"), ("copper_fill", "outer layers filled with ground", "DC-001"),
+            ("outline", "rectangle, 1 mm corner radius", "from user"),
+            ("mounting_holes", "none", "from user"), ("heat", "none: no part above 0.2 W", "DC-001")]
+
+    def write(proj, rows):
+        fwrite(os.path.join(proj, "design", "board-definition.csv"),
+               "item,value,source,note\n" + "".join('%s,"%s",%s,\n' % r for r in rows))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        design = os.path.join(proj, "design")
+        with open(os.path.join(design, "decisions.md"), "a", encoding="utf-8") as fh:
+            fh.write("\n## Board definition (DC-001)\n\nDecided and reported.\n")
+        fwrite(os.path.join(design, "stackup.csv"), "layer,kind,thickness_mm,material,dk,source\n"
+               "board,board,1.6,FR4,,\nF.Cu,copper,0.035,,,\nB.Cu,copper,0.035,,,\n")
+        cons = os.path.join(design, "constraints.csv")
+        had = os.path.isfile(cons)
+        if not had:
+            fwrite(cons, "id,from,kind,objects,limit,enforced_by,sufficiency,standard_or_own,note\n")
+        with open(cons, "a", encoding="utf-8") as fh:
+            fh.write("CN-900,user,width,+5V,0.5,review:BD-52,whole,own figure,power width from current\n")
+        # not present: listed before the logical design checkpoint, a fail from it on
+        res = chk(ctx, tc, "boarddef", "--project", proj)
+        expect_run(f, "boarddef with no table", res, 0, "design/board-definition.csv not present")
+        res = chk(ctx, tc, "boarddef", "--project", proj, "--stage", "ST4")
+        expect_run(f, "boarddef with no table at ST4", res, 1, "FAIL  design/board-definition.csv not present")
+        # size and sides only: passes at ST4, the rules items listed; fails at ST7
+        write(proj, full[:2])
+        res = chk(ctx, tc, "boarddef", "--project", proj, "--stage", "ST4")
+        expect_run(f, "boarddef at ST4 with size and sides", res, 0, "2 of 15 items filled",
+                   "not yet due: layers", "boarddef: pass")
+        res = chk(ctx, tc, "boarddef", "--project", proj, "--stage", "ST7")
+        expect_run(f, "boarddef at ST7 with size and sides only", res, 1,
+                   "due at its checkpoint and not given: surface_finish", "not yet due: outline")
+        # every item: passes at the physical definition
+        write(proj, full)
+        res = chk(ctx, tc, "boarddef", "--project", proj, "--stage", "ST8")
+        expect_run(f, "boarddef complete at ST8", res, 0, "15 of 15 items filled", "boarddef: pass")
+        # faults, one each
+        bad = dict((r[0], r) for r in full)
+        bad["layers"] = ("layers", "4", "DC-001")
+        bad["thickness"] = ("thickness", "1.0 mm", "DC-001")
+        bad["quality_class"] = ("quality_class", "the good one", "DC-001")
+        bad["mounting_holes"] = ("mounting_holes", "2 x M3 plated", "DC-001")
+        bad["power_widths"] = ("power_widths", "CN-901", "DC-001")
+        bad["via_plan"] = ("via_plan", "0.6/0.3 mm", "DC-777")
+        bad["heat"] = ("heat", "none", "from memory")
+        write(proj, list(bad.values()) + [("colour", "green", "from user"), ("size", "again", "from user")])
+        res = chk(ctx, tc, "boarddef", "--project", proj, "--stage", "ST8")
+        expect_run(f, "boarddef faults", res, 1, "layers '4': design/stackup.csv has 2 copper layers",
+                   "thickness '1.0 mm': design/stackup.csv's board row says 1.6 mm",
+                   "quality_class 'the good one': name the IPC class",
+                   "mounting_holes '2 x M3 plated': say how they come",
+                   "power_widths: CN-901 not in design/constraints.csv",
+                   "via_plan: source 'DC-777': DC-777 is not in design/decisions.md",
+                   "heat: source 'from memory' must be",
+                   "colour (line 17): not a board definition item", "size (line 18): given twice")
+        # provisional: allowed before the board checkpoint, a fail from it on
+        prov = [r if r[0] != "size" else ("size", "50 x 30 mm, enclosure not known", "provisional: DC-001")
+                for r in full]
+        write(proj, prov)
+        expect_run(f, "boarddef provisional size at ST8", chk(ctx, tc, "boarddef", "--project", proj, "--stage",
+                                                              "ST8"), 0, "boarddef: pass")
+        expect_run(f, "boarddef provisional size at ST11", chk(ctx, tc, "boarddef", "--project", proj, "--stage",
+                                                               "ST11"), 1, "a provisional value is not a source")
+        # a board-only footprint joined to a net: comes from the schematic instead
+        write(proj, full)
+        pcb = [os.path.join(proj, "hardware", n) for n in os.listdir(os.path.join(proj, "hardware"))
+               if n.endswith(".kicad_pcb")]
+        if not pcb:
+            f.append("the check fixture has no board file; the board-only test did not run")
+        else:
+            text = fread(pcb[0])
+            m = re.search(r'\(footprint "[^"]*"', text)
+            pad_net = re.search(r'\(net \d+ "([^"]+)"\)|\(net "([^"]+)"\)', text[m.start():]) if m else None
+            if not m or not pad_net:
+                f.append("the check fixture's board has no footprint with a pad on a net")
+            else:
+                at = m.end()
+                fwrite(pcb[0], text[:at] + "\n\t\t(attr smd board_only)" + text[at:])
+                res = chk(ctx, tc, "boarddef", "--project", proj, "--stage", "ST8")
+                expect_run(f, "boarddef with a board-only footprint on a net", res, 1,
+                           "is a board-only footprint joined to", "comes from the schematic")
+    return f
+
+
 SCRIPT_TESTS += [
+    ("table_check boarddef: items due by checkpoint, sources, cross-checks, board-only on a net",
+     test_check_boarddef),
     ("adoption: KiCad files in the root or another folder, recorded and found by every check", test_adopt_own_layout),
     ("table_check: checklists, missing tables, KiCad's severities, impact, writers, staged passes",
      test_check_hb7_tables),
@@ -4202,9 +4426,13 @@ class S4Sch:
             self.put(key, text)
 
     def put(self, key, text):
-        """put("rails_csv", text) writes design/rails.csv; None removes the file."""
+        """put("rails_csv", text) writes design/rails.csv; None removes the file. "instructions_md" is
+        firmware/instructions.md under the project root; "firmware_md" the old design/firmware.md."""
         path = os.path.join(self.design, key.replace("_", ".") if "_" in key else key)
         path = os.path.join(self.design, {"module_nets_csv": "module-nets.csv"}.get(key, os.path.basename(path)))
+        if key == "instructions_md":
+            path = os.path.join(self.proj, "firmware", "instructions.md")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
         if text is None:
             if os.path.isfile(path):
                 os.remove(path)
@@ -4515,10 +4743,10 @@ must: hold NET_B low at start; reads nothing; threshold none; respond within the
 
 
 def test_s4_firmware_page(ctx):
-    """firmware_page(): the closing text sheet, generated from design/firmware.md, each line with its status."""
+    """firmware_page(): the closing text sheet, generated from firmware/instructions.md, each line with its status."""
     f = []
     with tempfile.TemporaryDirectory() as tmp:
-        p = S4Sch(ctx, tmp, firmware_md=S4_FIRMWARE)
+        p = S4Sch(ctx, tmp, instructions_md=S4_FIRMWARE)
         s = p.new()
         s.add_sheet("Child", "child.kicad_sch")
         page = s.firmware_page()
@@ -4553,15 +4781,15 @@ def test_s4_firmware_page(ctx):
                 ("a missing line that does not say what", "missing: the response time", "missing:", "line 6"),
                 ("a line with no source", " Source: sheet alpha.", "", "line 3"),
                 ("a line that is no heading, can or must", "## Across modules", "also: something", "line 5")):
-            p.put("firmware_md", S4_FIRMWARE.replace(old, new))
+            p.put("instructions_md", S4_FIRMWARE.replace(old, new))
             s = p.new()
             s.firmware_page()
             code, msgs = s.write()
-            expect(f, code == 1 and any("design/firmware.md" in m and said in m for m in msgs),
+            expect(f, code == 1 and any("firmware/instructions.md" in m and said in m for m in msgs),
                    "%s: code %s, %r" % (what, code, msgs))
         many = S4_FIRMWARE + "".join("can: signal %d of many; meaning; range; speed. Source: report. Status: missing: "
                                      "the range\n" % i for i in range(150))
-        p.put("firmware_md", many)
+        p.put("instructions_md", many)
         s = p.new()
         page = s.firmware_page()
         text = "".join(page.items)
@@ -4571,8 +4799,8 @@ def test_s4_firmware_page(ctx):
         height = {"A3": 297, "A2": 420, "A1": 594, "A0": 841}.get(page.paper, 0)
         expect(f, ys and max(ys) <= height - 46, "a long list runs into the title block: lowest text at %s on %s"
                % (max(ys) if ys else None, page.paper))
-        p.put("firmware_md", None)
-        p.refused(f, "no design/firmware.md", lambda s: s.firmware_page(), "design/firmware.md")
+        p.put("instructions_md", None)
+        p.refused(f, "no firmware/instructions.md", lambda s: s.firmware_page(), "firmware/instructions.md")
     return f
 
 
@@ -4655,7 +4883,7 @@ def test_s4_kicad_skeleton(ctx):
     f = []
     with tempfile.TemporaryDirectory() as tmp:
         p = S4Sch(ctx, tmp, modules_csv=S4_MODULES.replace("100-102", "100-199"), module_nets_csv=S4_NETS,
-                  rails_csv=S4_RAILS, firmware_md=S4_FIRMWARE)
+                  rails_csv=S4_RAILS, instructions_md=S4_FIRMWARE)
         s = p.schlib.Schematic(p.path, date="2026-01-02")
         s.make_power_symbol("+7V5", like="+5V")
         fp = "Resistor_SMD:R_0603_1608Metric"
@@ -5316,12 +5544,12 @@ def test_t2_erc_power_ref(ctx):
     power, pin = expected
     first = t2_violation(T2_NOT_DRIVEN, "Symbol #PWR104 Pin 1 [Power input, Line]")
     second = t2_violation(T2_NOT_DRIVEN, "Symbol #PWR106 Pin 1 [Power input, Line]")
-    expect(f, build.erc_hits(expected, first) == [power], "the run that names #PWR104 does not match the expected line")
-    expect(f, build.erc_hits(expected, second) == [power],
-           "the run that names #PWR106 does not match the line written with #PWR104: %r" % build.erc_hits(expected, second))
+    expect(f, ctx.h.erc_hits(expected, first) == [power], "the run that names #PWR104 does not match the expected line")
+    expect(f, ctx.h.erc_hits(expected, second) == [power],
+           "the run that names #PWR106 does not match the line written with #PWR104: %r" % ctx.h.erc_hits(expected, second))
     flag = [("PWR_FLAG", "Symbol #FLG Pin 1", "DC-001")]
     for ref in ("#FLG01", "#FLG0102"):
-        expect(f, build.erc_hits(flag, t2_violation("PWR_FLAG fixture text", "Symbol %s Pin 1 [Power output, Line]" % ref)) == flag,
+        expect(f, ctx.h.erc_hits(flag, t2_violation("PWR_FLAG fixture text", "Symbol %s Pin 1 [Power output, Line]" % ref)) == flag,
                "an expected item written \"#FLG\" does not match %s" % ref)
     # what must still be told apart
     news = (
@@ -5332,8 +5560,8 @@ def test_t2_erc_power_ref(ctx):
         ("another part", t2_violation("Pin not connected", "Symbol U2 Pin 1 [Input, Line]")),
     )
     for name, v in news:
-        expect(f, build.erc_hits(expected, v) == [], "%s was taken as expected: %r" % (name, build.erc_hits(expected, v)))
-    expect(f, build.erc_hits(expected, t2_violation("Pin not connected", "Symbol U1 Pin 1 [Input, Line]")) == [pin],
+        expect(f, ctx.h.erc_hits(expected, v) == [], "%s was taken as expected: %r" % (name, ctx.h.erc_hits(expected, v)))
+    expect(f, ctx.h.erc_hits(expected, t2_violation("Pin not connected", "Symbol U1 Pin 1 [Input, Line]")) == [pin],
            "the expected item on a part no longer matches")
     return f
 
@@ -6117,9 +6345,10 @@ def test_kicad_s1_probe(ctx):
                                                  "beta,beta.kicad_sch,200-299,second\n"),
                           ("design/module-nets.csv", "net,modules,note\nNET_A,alpha;beta,a signal\n"),
                           ("design/rails.csv", "rail,kind,voltage,source,note\n+5V,supply,5,,\nGND,ground,0,,\n"),
-                          ("design/firmware.md", "# Firmware instructions: fixture\n## alpha\ncan: NET_A on pin 3; the "
+                          ("firmware/instructions.md", "# Firmware instructions: fixture\n## alpha\ncan: NET_A on pin 3; the "
                            "level of the input; 0 to 3.3 V; 1 kHz. Source: sheet alpha. Status: decided with the user "
                            "(DC-001)\n")):
+            os.makedirs(os.path.dirname(os.path.join(made, rel)), exist_ok=True)
             fwrite(os.path.join(made, rel), text)
         os.makedirs(os.path.join(made, "hardware"))
         s = ctx.module("schlib").Schematic(os.path.join(made, "hardware", "t.kicad_sch"), date="2026-01-02")
@@ -6238,13 +6467,13 @@ def test_s1_netload(ctx):
                    "alpha.kicad_sch 5 mA", "beta.kicad_sch 500 uA", "+5V total: 5.5 mA",
                    "/NET_A", "driven by U101.2", "beta.kicad_sch up to 7.13 mA", "no budget given")
         res = s1(ctx, proj, "netload", "--budget", "+5V=0.0065")
-        expect_run(f, "netload with a budget the rail nearly fills", res, 0, "92% of the budget 6.5 mA",
+        expect_run(f, "netload with a budget the rail nearly fills", res, 0, "85% of the budget 6.5 mA",
                    "ABOVE the level 80%")
         res = s1(ctx, proj, "netload", "--budget", "+5V=0.0065", "--level", "95")
-        expect_run(f, "netload with a higher level", res, 0, "92% of the budget 6.5 mA")
+        expect_run(f, "netload with a higher level", res, 0, "85% of the budget 6.5 mA")
         expect(f, "ABOVE" not in res[1], "netload flagged a rail under the level given")
         res = s1(ctx, proj, "netload", "--budget", "+5V=0.1")
-        expect(f, "ABOVE" not in res[1] and "6% of the budget 100 mA" in res[1],
+        expect(f, "ABOVE" not in res[1] and "5% of the budget 100 mA" in res[1],
                "netload with a wide budget: %s" % res[1][-300:])
         more = s1_project(os.path.join(tmp, "more"), s1_add("beta", s1_r("R209", 228.6, ("pwr", "+5V"))))
         expect_run(f, "netload with one more load on another sheet", s1(ctx, more, "netload"), 0,
@@ -6479,6 +6708,2825 @@ SCRIPT_TESTS += [
 # ======================================================================== end of T1 section
 
 
+# ======================================================================== board release: generator and rules (C4a) section
+# pcblib.py, project_settings.py, build.py, schlib.py, kicad_env.py, kicad_pro_defaults.json.
+# Only the C4a fold worker adds tests here.
+
+C4A_FAB_EXTRA = ("smd_pad_to_pad,0.1,fixture,2026-01-02,standard,0.15,\n"
+                 "pth_hole_clearance_inner,0.2,fixture,2026-01-02,standard,0.25,\n")
+C4A_CONS_EXTRA = (
+    "CN-010,user,width,SENSE,0.3,dru:sense-wide,whole,own figure,\n"
+    "CN-011,user,clearance,class:Power;other_footprint:U1;layer:outer;severity:warning,0.5,dru:power-near-u1,"
+    "whole,own figure,\n"
+    "CN-012,user,disallow,area:ANT,via;track,dru:antenna-clear,whole,own figure,\n"
+    "CN-013,user,width,/Power/LED,0.3,dru:netclass Led,whole,own figure,\n")
+C4A_FLOORPLAN = ("kind,name,layer,area,nets,order,note\n"
+                 "zone,LEFT,,100 100;115 100;115 120;100 120,,,\n"
+                 "zone,RIGHT,,115 100;130 100;130 120;115 120,,,\n"
+                 "channel,SENSE LINE,F.Cu,102 104;112 104,SENSE,1,\n")
+
+
+def test_c4a_rules(ctx):
+    """project_settings.py: the rule file's order (floor, Default class, kinds of item, classes, rows in
+    order), keyed objects with layer and severity, disallow rows, inherited class figures, the presets
+    and the ratsnest colours."""
+    f = []
+    ps = ctx.module("project_settings", "project_settings_c4a")
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = ctx.fx.make_lib_project(os.path.join(tmp, "p"))
+        design = os.path.join(proj, "design")
+        caps, cons = os.path.join(design, "fab-capabilities.csv"), os.path.join(design, "constraints.csv")
+        fwrite(caps, fread(caps) + C4A_FAB_EXTRA)
+        fwrite(cons, fread(cons) + C4A_CONS_EXTRA)
+        fwrite(os.path.join(design, "floorplan.csv"), C4A_FLOORPLAN)
+        pro = os.path.join(proj, "hardware", "x.kicad_pro")
+        notes = ps.write_project(pro, design)
+        text = fread(os.path.splitext(pro)[0] + ".kicad_dru")
+        order = ['(rule "fab: copper clearance"', '(rule "netclass Default clearance"', '(rule "fab: SMD pad to pad"',
+                 '(rule "netclass Led width"', '(rule "netclass Power clearance"', '(rule "sense-wide"',
+                 '(rule "power-near-u1"', '(rule "antenna-clear"']
+        at = [text.find(o) for o in order]
+        expect(f, -1 not in at and at == sorted(at), "rule order: %r" % list(zip(order, at)))
+        expect(f, "Led takes clearance, via_diameter, via_drill from the Default class" in text,
+               "the inherited figures of a class are not said")
+        near = text[text.find('(rule "power-near-u1"'):].split("\n(rule", 1)[0]
+        for want in ("(layer outer)", "(severity warning)", "A.hasNetclass('Power') && B.memberOfFootprint('U1')",
+                     "B.hasNetclass('Power') && A.memberOfFootprint('U1')", "(constraint clearance (min 0.5mm))"):
+            expect(f, want in near, "rule power-near-u1 lacks %r:\n%s" % (want, near))
+        expect(f, "(constraint disallow via track)" in text and "A.intersectsArea('ANT')" in text,
+               "the disallow row is not written as one rule")
+        expect(f, "(condition \"A.NetName == 'SENSE'\")" in text, "a plain net row lost its plain condition")
+        d = json.loads(fread(pro))
+        ds = d["board"]["design_settings"]
+        expect(f, [0.2, 0.3, 0.4] == [w for w in ds["track_widths"] if w in (0.2, 0.3, 0.4)]
+               and all(w in ds["track_widths"] for w in (0.2, 0.3, 0.4)),
+               "pre-defined widths (Default, the width rule, Power): %r" % ds["track_widths"])
+        expect(f, {"diameter": 0.6, "drill": 0.3} in ds["via_dimensions"], "via sizes: %r" % ds["via_dimensions"])
+        classes = dict((c["name"], c) for c in d["net_settings"]["classes"])
+        colours = set(c["pcb_color"] for c in classes.values())
+        expect(f, len(colours) == len(classes) == 3, "each class its own ratsnest colour: %r" % classes)
+        expect(f, classes["Led"]["clearance"] == classes["Default"]["clearance"] and classes["Led"]["track_width"] == 0.3,
+               "class Led: %r" % classes["Led"])
+        expect(f, list(d["net_settings"]["net_colors"]) == ["SENSE"], "channel colours: %r" % d["net_settings"]["net_colors"])
+        expect(f, not [n for n in notes if "smd_pad_to_pad" in n or "mask" in n], "an optional item gave a note: %r" % notes)
+        # planted faults: rows swapped change the order; a bad key, a bad severity and an empty disallow refused
+        fwrite(cons, fread(cons).replace(C4A_CONS_EXTRA, "".join(reversed(C4A_CONS_EXTRA.splitlines(True)))))
+        ps.write_project(pro, design)
+        text = fread(os.path.splitext(pro)[0] + ".kicad_dru")
+        expect(f, text.find('(rule "antenna-clear"') < text.find('(rule "sense-wide"'),
+               "the design rules are not written in row order")
+        base = fread(cons)
+        for row, said in (("CN-020,user,clearance,colour:red,0.3,dru:x,whole,own figure,\n", "the key 'colour'"),
+                          ("CN-021,user,clearance,SENSE;severity:maybe,0.3,dru:y,whole,own figure,\n", "severity:maybe"),
+                          ("CN-022,user,disallow,SENSE,,dru:z,whole,own figure,\n", "a disallow row")):
+            fwrite(cons, base + row)
+            try:
+                ps.write_project(pro, design)
+                f.append("%s accepted" % row.split(",")[0])
+            except ps.SettingsError as e:
+                expect(f, said in str(e), "%s: %s" % (row.split(",")[0], e))
+    return f
+
+
+C4A_UNITS = r'''
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import pcbnew, pcblib
+tmp, net, design = sys.argv[2], sys.argv[3], sys.argv[4]
+out = {}
+logs = []
+out["mm"] = pcblib.MM(133.73)
+dru = os.path.join(tmp, "u.kicad_dru")
+open(dru, "w").write("(version 1)\n(rule \"cap\"\n\t(condition \"A.NetName == 'SENSE'\")\n\t(constraint length (max 12mm)))\n"
+                     "(rule \"near\"\n\t(condition \"A.hasNetclass('Power') && B.memberOfFootprint('U1')\")\n"
+                     "\t(constraint clearance (min 0.5mm)))\n"
+                     "(rule \"fab: track width\"\n\t(condition \"A.Type == 'track'\")\n\t(constraint track_width (min 0.1mm)))\n")
+d = pcblib.read_dru(dru)
+out["max_length"], out["ignored"] = d["max_length"], d["ignored"]
+fpc = os.path.join(design, "floorplan.csv")
+open(fpc, "w").write("kind,name,layer,area,nets,order,note\nzone,LEFT,,100 100;115 100;115 120;100 120,,,\n"
+                     "channel,S,F.Cu,101 101;114 101,SENSE,1,\n")
+fl = pcblib.read_floorplan(design)
+out["floor"] = [len(fl["zones"]), [[float(o), n] for o, n in fl["channels"]]]
+open(fpc, "w").write("kind,name,layer,area,nets,order,note\nzone,BAD,,100 100;115,,,\n")
+try:
+    pcblib.read_floorplan(design)
+    out["floor_bad"] = "accepted"
+except pcblib.PcbError as e:
+    out["floor_bad"] = str(e)
+os.remove(fpc)
+b = pcblib.GenBoard(os.path.join(tmp, "u.kicad_pcb"), net, design_dir=design, seed=2, log=logs.append)
+b.outline(0, 0, 30, 20)
+diffs = []
+for ref, x, y, rot, back in (("U1", 14, 9, 30, True), ("C1", 8, 9, 90, False), ("R2", 9, 16, 0, False)):
+    c = b.comps[ref]
+    path, _ = pcblib.hwcommon.resolve_footprint(c["footprint"], b.hw)
+    lib = pcbnew.FootprintLoad(os.path.dirname(path), c["footprint"].split(":")[1])
+    local = dict((p.GetNumber(), p.GetPosition()) for p in lib.Pads())
+    fp = b.place(ref, x, y, rot, back)
+    pad = [p for p in fp.Pads() if p.GetNumber() == "1"][0]
+    lx, ly = pcbnew.ToMM(local["1"].x), pcbnew.ToMM(local["1"].y)
+    added = b.fixed_copper([{"net": pad.GetNetname(), "layer": "B.Cu" if back else "F.Cu", "width": 0.2, "part": ref,
+                             "points": [(lx, ly), (lx + 0.1, ly)]}])
+    s = added[0].GetStart()
+    diffs.append(max(abs(s.x - pad.GetPosition().x), abs(s.y - pad.GetPosition().y)))
+out["part_diffs_nm"] = diffs
+b.comps["D1"]["properties"] = {"dnp": "", "exclude_from_bom": ""}       # as KiCad's netlist marks a part
+d1, r1 = b.place("D1", 25, 11, 90), b.place("R1", 25, 5, 90)
+out["dnp"] = [d1.IsDNP(), d1.IsExcludedFromBOM(), r1.IsDNP(), r1.IsExcludedFromBOM()]
+b.zone("GND", "B.Cu", [(1, 1), (10, 1), (10, 10), (1, 10)])
+b.zone("+3V3", "B.Cu", [(5, 5), (15, 5), (15, 15), (5, 15)])
+b.silk_text("C4A", 5, 18, font="No Such Font C4A")
+n0 = sum(1 for d in b.board.GetDrawings() if d.GetLayer() == pcbnew.B_SilkS and d.GetShape() == pcbnew.SHAPE_T_POLY)
+b.silk_logo("Symbol", "OSHW-Logo2_9.8x8mm_SilkScreen", 2, 2, side="B", largest_only=True)
+out["logo"] = sum(1 for d in b.board.GetDrawings() if d.GetLayer() == pcbnew.B_SilkS and d.GetShape() == pcbnew.SHAPE_T_POLY) - n0
+try:
+    json.dump({"version": 99}, open(os.path.join(tmp, "rb.json"), "w"))
+    b.apply_readback(os.path.join(tmp, "rb.json"))
+    out["readback_version"] = "accepted"
+except pcblib.PcbError as e:
+    out["readback_version"] = str(e)
+out["problems"] = list(b.problems)
+b2 = pcblib.GenBoard(os.path.join(tmp, "u2.kicad_pcb"), net, design_dir=design, seed=2, log=logs.append)
+b2.outline_poly([(0, 0), (10, 0), (0, 10), (10, 10)])
+b2.place("J1", 3, 3)
+parked = b2.park(blocks={"first": (1, 1)})
+out["parked"] = dict((k, v) for k, v in parked.items())
+out["parked_below"] = all(pcbnew.ToMM(b2.fps[r].GetPosition().y) > 110 for v in parked.values() for r in v)
+out["problems2"] = list(b2.problems)
+b3 = pcblib.GenBoard(os.path.join(tmp, "u3.kicad_pcb"), net, design_dir=design, seed=2, log=logs.append)
+b3.outline_poly([(0, 0), (30, 0), (30, 20), (3, 20), (3, 18), (0, 18)])
+out["problems3"] = list(b3.problems)
+fpath, _ = pcblib.hwcommon.resolve_footprint("Resistor_SMD:R_0603_1608Metric", b.hw)
+fp = pcblib.footprint_load(os.path.dirname(fpath), "R_0603_1608Metric")
+drawing = dict((n, (x, y, w, h)) for n, x, y, w, h, _ in pcblib.footprint_pads(fp))
+out["compare_same"] = pcblib.footprint_compare(fp, drawing)[1]
+bad = dict(drawing)
+bad["2"] = (bad["2"][0], bad["2"][1], bad["2"][2] - 0.2, bad["2"][3])
+out["compare_bad"] = pcblib.footprint_compare(fp, bad)[1]
+out["edit"] = pcblib.footprint_edit(fp, remove=["2"])
+out["compare_removed"] = pcblib.footprint_compare(fp, drawing)[1]
+saved = pcblib.footprint_save(fp, os.path.join(tmp, "own.pretty"), "R_ONE_PAD")
+out["saved_pads"] = len(list(pcblib.footprint_load(os.path.join(tmp, "own.pretty"), "R_ONE_PAD").Pads()))
+out["logs"] = [l for l in logs if l.startswith(("outline:", "parked"))]
+cons = os.path.join(design, "constraints.csv")
+base = open(cons).read()
+open(cons, "w").write(base.replace("dru:sense-no-vias,whole,own figure,fixture",
+                                   "dru:sense-no-vias,whole,own figure,vias as a fallback: DC-001"))
+out["fallback"] = pcblib.via_fallbacks(design)
+open(cons, "w").write(base.replace("dru:sense-no-vias,whole,own figure,fixture",
+                                   "dru:sense-no-vias,whole,own figure,fallback allowed"))
+out["fallback_bad"] = pcblib.via_fallbacks(design)
+open(cons, "w").write(base)
+print("PROBE " + json.dumps(out, sort_keys=True))
+'''
+
+
+def test_c4a_kicad_units(ctx):
+    """pcblib against KiCad: rounding, the rule reader's length caps and ignored rules, the floor-plan
+    reader, part-relative copper on front and back parts to the nanometre, overlapping zones, a missing
+    font, a read-back of another version, a crossed outline, parking by block, the footprint helpers."""
+    ctx.need_cli()
+    kpy = kicad_python(ctx)
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = ctx.fx.make_lib_project(os.path.join(tmp, "p"))
+        if not expect_run(f, "schematic and netlist", run([sys.executable, os.path.join(proj, SK, "build.py"),
+                                                           "sch", "erc", "netlist"], cwd=proj), 0, "ERC: 0 violations"):
+            return f
+        probe = os.path.join(tmp, "probe.py")
+        fwrite(probe, C4A_UNITS)
+        res = run([kpy, probe, ctx.scripts, tmp, os.path.join(proj, "hardware", "libfix.net"),
+                   os.path.join(proj, "design")])
+        m = re.search(r"^PROBE (.*)$", res[1], re.MULTILINE)
+        if not expect(f, res[0] == 0 and m, "probe failed: %s" % res[1][-900:]):
+            return f
+        got = json.loads(m.group(1))
+        expect(f, got["mm"] == 133730000, "MM(133.73) is %r nm" % got["mm"])
+        expect(f, got["max_length"] == {"SENSE": 12.0} and got["ignored"] == ["near"],
+               "rule reader: lengths %r, ignored %r" % (got["max_length"], got["ignored"]))
+        expect(f, got["floor"] == [1, [[1.0, ["SENSE"]]]], "floor plan read: %r" % got["floor"])
+        expect(f, "line 2" in got["floor_bad"], "a floor-plan zone of two points: %r" % got["floor_bad"])
+        expect(f, got["part_diffs_nm"] == [0, 0, 0], "part-relative copper off its pad by %r nm" % got["part_diffs_nm"])
+        p = " | ".join(got["problems"])
+        expect(f, "overlap on B.Cu with the same priority 0" in p, "overlapping zones not reported: %s" % p)
+        expect(f, "font No Such Font C4A is not on this machine" in p, "a missing font not reported: %s" % p)
+        expect(f, "readback version 99" in got["readback_version"], "read-back version: %r" % got["readback_version"])
+        expect(f, got["dnp"] == [True, True, False, False], "not-fitted and BOM marks on the board: %r" % got["dnp"])
+        expect(f, got["logo"] >= 1, "the logo's largest outline was not drawn on B.SilkS (%r shapes)" % got["logo"])
+        p2 = " | ".join(got["problems2"])
+        expect(f, "outline: KiCad reads" in p2, "a crossed outline not reported: %s" % p2)
+        expect(f, "park: C2 is in no block" in p2 and "park: R2 is in no block" in p2,
+               "parts in no block not reported: %s" % p2)
+        expect(f, got["parked_below"] and "J1" not in sum(got["parked"].values(), []) and
+               "U1" in got["parked"].get("first", []), "parking: %r" % got["parked"])
+        expect(f, got["problems3"] == [] and any("one closed polygon of 6 corners" in l for l in got["logs"]),
+               "a notched outline: %r %r" % (got["problems3"], got["logs"]))
+        expect(f, got["fallback"] == [{"SENSE": "DC-001"}, []] and got["fallback_bad"][0] == {} and
+               "no DC- decision named" in " ".join(got["fallback_bad"][1]),
+               "via fallback from the constraint's note: %r %r" % (got["fallback"], got["fallback_bad"]))
+        expect(f, got["compare_same"] == [], "a footprint against its own figures: %r" % got["compare_same"])
+        expect(f, got["compare_bad"] == ["pad 2: width differ from the drawing by more than 0.01 mm"],
+               "a pad 0.2 mm narrow: %r" % got["compare_bad"])
+        expect(f, got["edit"] == ["pad 2 removed"] and
+               got["compare_removed"] == ["pad 2: 0 in the footprint, 1 in the drawing"] and got["saved_pads"] == 1,
+               "footprint edit and save: %r %r %r" % (got["edit"], got["compare_removed"], got["saved_pads"]))
+    return f
+
+
+C4A_BUILD = r'''
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import pcbnew, pcblib
+net, pcb, trace, mode = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+b = pcblib.GenBoard(pcb, net, seed=7)
+b.outline_poly([(0, 0), (30, 0), (30, 20), (3, 20), (3, 18), (0, 18)])
+if mode == "readback":
+    b.apply_readback(sys.argv[6])
+else:
+    b.place_by_edge("J1", "left", 1.0, 6.0)
+    for ref, (x, y, r) in sorted({"C1": (8, 9, 90), "U1": (14, 9, 0), "C2": (20, 9, 90), "R1": (25, 5, 90),
+                                  "D1": (25, 11, 90), "R2": (9, 15, 0)}.items()):
+        b.place(ref, x, y, r)
+b.zone("GND", "B.Cu", [(0.5, 0.5), (29.5, 0.5), (29.5, 19.5), (3.5, 19.5), (3.5, 17.5), (0.5, 17.5)],
+       holes=[[(11, 1.5), (13, 1.5), (13, 3), (11, 3)]], name="GND plane")
+rows = []
+if mode == "fresh":
+    r1 = [p for p in b.fps["R1"].Pads() if p.GetNumber() == "2"][0].GetPosition()
+    d1 = [p for p in b.fps["D1"].Pads() if p.GetNumber() == "2"][0].GetPosition()
+    ax, ay, ex, ey = [pcbnew.ToMM(v) for v in (r1.x, r1.y, d1.x, d1.y)]
+    rows = [{"net": b.padnet[("R1", "2")], "layer": "F.Cu", "width": 0.25,
+             "points": [(ax, ay), (ax + 1.5, ay), (ax + 1.5, ey), (ex, ey)]}]
+    b.fixed_copper(rows, frame="board")
+if mode == "plane":
+    b.keepout(9.3, 5.4, 12.4, 8.0, name="no copper at U1 pin 1")
+b.review_layers()
+if mode == "placed":            # placed and saved, not routed: for pcblib.py route --plan
+    b.save()
+    sys.exit(0)
+b.route(order=["SENSE"], record=trace if mode == "fresh" else None)
+try:
+    b.fixed_copper(rows or [{"net": "SENSE", "layer": "F.Cu", "width": 0.2, "points": [(1, 1), (2, 1)]}])
+    print("NOT REFUSED")
+except pcblib.PcbError as e:
+    print("REFUSED: %s" % e)
+print("FIXED " + json.dumps(rows))
+sys.exit(b.finish(argv=[]))
+'''
+
+
+def _c4a_segments(ctx, path):
+    root = ctx.h.read_sexpr(path)
+    out = []
+    for s in ctx.h.find(root, "segment"):
+        a, b = ctx.h.first(s, "start"), ctx.h.first(s, "end")
+        out.append((ctx.h.value(s, "net"), ctx.h.value(s, "layer"), round(float(a[1]), 4), round(float(a[2]), 4),
+                    round(float(b[1]), 4), round(float(b[2]), 4)))
+    return out
+
+
+def test_c4a_kicad_generator(ctx):
+    """GenBoard on the library fixture: a notched outline, a part placed by its body edge, fixed copper
+    kept as laid and refused after routing, the review layers from the floor plan, the route order
+    with a named net first, a trace for the viewer, DRC clean. A failed plane drop stops the build and
+    lays no plane track. A read-back of a hand edit keeps the engineer's track as fixed copper and the
+    untouched router copper rippable."""
+    ctx.need_cli()
+    kpy = kicad_python(ctx)
+    env = lib_env(ctx)
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = ctx.fx.make_lib_project(os.path.join(tmp, "g"))
+        fwrite(os.path.join(proj, "design", "floorplan.csv"), C4A_FLOORPLAN)
+        if not expect_run(f, "schematic and netlist", run([sys.executable, os.path.join(proj, SK, "build.py"),
+                                                           "sch", "erc", "netlist"], cwd=proj), 0, "ERC: 0 violations"):
+            return f
+        hw = os.path.join(proj, "hardware")
+        net, pcb = os.path.join(hw, "libfix.net"), os.path.join(hw, "libfix.kicad_pcb")
+        script, trace = os.path.join(tmp, "gen.py"), os.path.join(tmp, "run.trace")
+        fwrite(script, C4A_BUILD)
+        res = run([kpy, script, ctx.scripts, net, pcb, trace, "fresh"], env=env)
+        if not expect_run(f, "generator with fixed copper", res, 0, "outline: one closed polygon of 6 corners",
+                          "J1 placed by its fabrication drawing: 1.000 mm from the left edge",
+                          "fixed copper: 3 items laid before routing",
+                          "review layers: 2 zones, 0 keep-outs on User.1 (Zones), 1 channels on User.2 (Channels)",
+                          "route order: 1 named", "trace written: ", "REFUSED: fixed_copper(): lay copper before route()",
+                          "DRC in place, zones poured again and saved: 0 violations, 0 unconnected, 0 parity items"):
+            return f
+        rows = json.loads(re.search(r"^FIXED (.*)$", res[1], re.MULTILINE).group(1))
+        pts = [tuple(round(v, 4) for v in p) for p in rows[0]["points"]]
+        laid = set((a + b) for a, b in zip(pts, pts[1:]))
+        segs = _c4a_segments(ctx, pcb)
+        expect(f, laid <= set(s[2:] for s in segs), "the fixed copper is not in the board as laid: %r" % laid)
+        expect(f, os.path.getsize(trace) > 1000, "the trace is %d bytes" % os.path.getsize(trace))
+        text = fread(pcb)
+        expect(f, '"Zones"' in text and '"Channels"' in text and "SENSE LINE (F.Cu, order 1)" in text,
+               "review layers not named or the channel not labelled")
+        given = os.path.join(tmp, "given.kicad_pcb")
+        shutil.copy(pcb, given)
+        # M-051: a failed plane drop stops the build and lays no plane track
+        res = run([kpy, script, ctx.scripts, net, pcb, trace, "plane"], env=env)
+        expect_run(f, "generator with a plane pad in a keep-out", res, 1,
+                   "not routed: GND at U1.1 (no via into its plane)", "Violation:")
+        near = [s for s in _c4a_segments(ctx, pcb) if s[0] == "GND" and
+                any(109.3 <= x <= 112.4 and 105.4 <= y <= 108.0 for x, y in (s[2:4], s[4:6]))]
+        expect(f, not near, "a failed plane drop laid GND track at U1 pin 1: %r" % near)
+        # read-back: one router track moved by hand, the rest untouched
+        user = os.path.join(tmp, "user.kicad_pcb")
+        edit = os.path.join(tmp, "edit.py")
+        fwrite(edit, "import sys, pcbnew\nb = pcbnew.LoadBoard(sys.argv[1])\n"
+                     "t = [t for t in b.GetTracks() if t.GetNetname() == 'SENSE' and t.Type() == pcbnew.PCB_TRACE_T][0]\n"
+                     "t.SetWidth(pcbnew.FromMM(0.35))\npcbnew.SaveBoard(sys.argv[2], b)\n"
+                     "print('EDITED %d' % sum(1 for t in b.GetTracks() if t.GetNetname() == 'SENSE'))\n")
+        res = run([kpy, edit, given, user])
+        if not expect(f, res[0] == 0 and "EDITED" in res[1], "the hand edit failed: %s" % res[1][-400:]):
+            return f
+        out = os.path.join(tmp, "readback.json")
+        res = run([kpy, os.path.join(ctx.scripts, "pcblib.py"), "readback", user, out, "--given", given])
+        expect_run(f, "readback with the given board", res, 0, "changes from the given board",
+                   "copper of SENSE: 1 items added or moved by hand, 1 removed")
+        data = json.loads(fread(out)) if os.path.isfile(out) else {}
+        fixed = [r for r in data.get("fixed", []) if r.get("net") == "SENSE"]
+        expect(f, len(fixed) == 1 and fixed[0]["width"] == 0.35 and data.get("routed") and
+               all(r.get("net") != "SENSE" or r.get("width") != 0.35 for r in data["routed"]) and
+               [r for r in data.get("fixed", []) if r.get("net") != "SENSE" and r.get("net") == rows[0]["net"]],
+               "read-back split: %d fixed SENSE items, %d routed" % (len(fixed), len(data.get("routed", []))))
+        res = run([kpy, os.path.join(ctx.scripts, "pcblib.py"), "readback", user, os.path.join(tmp, "all.json")])
+        expect_run(f, "readback with no given board", res, 0, "no given board: all")
+        res = run([kpy, script, ctx.scripts, net, pcb, trace, "readback", out], env=env)
+        expect_run(f, "rebuild from the read-back", res, 0, "readback readback.json: 7 parts",
+                   "DRC in place, zones poured again and saved: 0 violations, 0 unconnected, 0 parity items")
+        wide = [s for s in ctx.h.find(ctx.h.read_sexpr(pcb), "segment")
+                if ctx.h.value(s, "net") == "SENSE" and ctx.h.value(s, "width") == "0.35"]
+        expect(f, len(wide) == 1, "the engineer's 0.35 mm piece is not in the rebuilt board once (%d)" % len(wide))
+    return f
+
+
+C4A_FIRMWARE = """# Firmware instructions: fixture
+## alpha
+can: NET_A on pin 3; the level of the input; 0 to 3.3 V; 1 kHz. Source: sheet alpha. Status: decided with the user (DC-001)
+"""
+
+
+def test_c4a_firmware_page(ctx):
+    """schlib firmware_page(): written from firmware/instructions.md under the project root; a project
+    with only design/firmware.md is told to move it; with neither, refused by the new name."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        p = S4Sch(ctx, tmp)
+        new = os.path.join(p.proj, "firmware", "instructions.md")
+        os.makedirs(os.path.dirname(new))
+        fwrite(new, C4A_FIRMWARE)
+        s = p.new()
+        s.add_sheet("Child", "child.kicad_sch")
+        page = s.firmware_page()
+        code, msgs = s.write()
+        text = " ".join(re.findall(r'\(text "((?:[^"\\]|\\.)*)"', p.read("firmware.kicad_sch"))) if code == 0 else ""
+        expect(f, code == 0 and s.sheets[-1] is page and "NET_A on pin 3" in text and "1 line: 1 decided" in text,
+               "firmware page from firmware/instructions.md: %s %r" % (code, msgs))
+        fwrite(new, C4A_FIRMWARE.replace(" Status: decided with the user (DC-001)", ""))
+        s = p.new()
+        s.firmware_page()
+        code, msgs = s.write()
+        expect(f, code == 1 and any("firmware/instructions.md line 3" in m for m in msgs),
+               "a line with no status: %s %r" % (code, msgs))
+        os.remove(new)
+        p.refused(f, "no firmware instructions", lambda s: s.firmware_page(), "firmware/instructions.md is missing")
+        p.put("firmware_md", C4A_FIRMWARE)
+        p.refused(f, "only design/firmware.md", lambda s: s.firmware_page(), "move the file to firmware/instructions.md")
+    return f
+
+
+def test_c4a_build_record_bom(ctx):
+    """build.py: --record refuses with no project checks and records by command after they pass; the
+    meaning diff sees a moved track at the same count; the BOM keeps a not-fitted part on its own line."""
+    f = []
+    b = ctx.module("build", "build_c4a")
+    a = SMALL_BOARD.replace("NET1", '(net "/A")').replace("NET2", '(net "/B")')
+    moved = a.replace("(end 1 0)", "(end 1 1)")         # the one track moved, the counts the same
+    got = b.meaning_diff("x.kicad_pcb", a.encode(), moved.encode())
+    expect(f, "copper: 1 tracks, arcs or vias added or moved, 1 removed or moved" in got,
+           "a moved track at the same count: %r" % got)
+    expect(f, "DNP" in b.BOM_LABELS and "${DNP}" in b.BOM_FIELDS and "${DNP}" in b.BOM_GROUP,
+           "the BOM has no DNP column or does not group by it")
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = ctx.fx.make_project(os.path.join(tmp, "p"))
+        target = os.path.join(proj, "hardware", "own.txt")
+        fwrite(target, "made by the project's own build\n")
+        cmd = [sys.executable, os.path.join(proj, SK, "build.py"), "--record", "hardware/own.txt", "--writer", "make"]
+        res = run(cmd, cwd=proj)
+        expect_run(f, "--record with no project checks", res, 2, "lists none", "Nothing was recorded")
+        expect(f, "hardware/own.txt" not in ownership(ctx, proj), "recorded although refused")
+        checks = os.path.join(proj, "scripts", "checks")
+        os.makedirs(checks, exist_ok=True)
+        fwrite(os.path.join(checks, "ok.py"), "import sys\nsys.exit(int(sys.argv[1]))\n")
+        settings = os.path.join(proj, "design", "build.json")
+        data = json.loads(fread(settings)) if os.path.isfile(settings) else {}
+        data["checks"] = ["python3 scripts/checks/ok.py 1"]
+        fwrite(settings, json.dumps(data))
+        res = run(cmd, cwd=proj)
+        expect(f, res[0] == 1 and "hardware/own.txt" not in ownership(ctx, proj), "recorded after a failing check: %s"
+               % res[1][-300:])
+        data["checks"] = ["python3 scripts/checks/ok.py 0"]
+        fwrite(settings, json.dumps(data))
+        res = run(cmd, cwd=proj)
+        row = ownership(ctx, proj).get("hardware/own.txt", {})
+        expect(f, res[0] == 0 and row.get("owner") == "script" and row.get("writer") == "make (own build)" and
+               row.get("hash") == ctx.h.sha256_file(target), "record after passing checks: %s %r" % (res[1][-300:], row))
+        expect_run(f, "--writer with no --record", run([sys.executable, os.path.join(proj, SK, "build.py"), "--writer",
+                                                        "make"], cwd=proj), 2, "--writer goes with --record")
+    return f
+
+
+def test_c4a_kicad_route_plan(ctx):
+    """pcblib.py route --plan prints the queue the route run would use, group by group and net by net, from the
+    floor plan and the rules, without routing: the board is not written and no copy is made. --order puts a named
+    net first. route with no OUT_DIR and no --plan is refused."""
+    ctx.need_cli()
+    kpy = kicad_python(ctx)
+    env = lib_env(ctx)
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = ctx.fx.make_lib_project(os.path.join(tmp, "g"))
+        fwrite(os.path.join(proj, "design", "floorplan.csv"), C4A_FLOORPLAN)
+        if not expect_run(f, "schematic and netlist", run([sys.executable, os.path.join(proj, SK, "build.py"),
+                                                           "sch", "erc", "netlist"], cwd=proj), 0, "ERC: 0 violations"):
+            return f
+        hw = os.path.join(proj, "hardware")
+        net, pcb = os.path.join(hw, "libfix.net"), os.path.join(hw, "libfix.kicad_pcb")
+        script = os.path.join(tmp, "gen.py")
+        fwrite(script, C4A_BUILD)
+        if not expect_run(f, "placed, not routed", run([kpy, script, ctx.scripts, net, pcb, "-", "placed"], env=env), 0):
+            return f
+        before = ctx.h.sha256_file(pcb)
+        segs = len(_c4a_segments(ctx, pcb))
+        pcblib = os.path.join(ctx.scripts, "pcblib.py")
+        res = run([kpy, pcblib, "route", pcb, "--plan"], env=env)
+        expect_run(f, "route --plan", res, 0, "route plan for libfix.kicad_pcb (not routed; the board is not written)",
+                   "floor-plan channels from design/floorplan.csv", "  critical: 1", "    1 SENSE", "  block-local: ")
+        listed = re.findall(r"^    \d+ (\S+)$", res[1], re.MULTILINE)
+        expect(f, len(listed) > 2 and len(set(listed)) == len(listed), "the plan lists %r" % listed)
+        expect(f, ctx.h.sha256_file(pcb) == before and len(_c4a_segments(ctx, pcb)) == segs == 0,
+               "--plan changed or routed the board")
+        expect(f, sorted(os.listdir(tmp)) == ["g", "gen.py"], "--plan made files: %r" % sorted(os.listdir(tmp)))
+        if len(listed) > 2:
+            last = listed[-1]
+            res = run([kpy, pcblib, "route", pcb, "--plan", "--order", last], env=env)
+            expect_run(f, "route --plan --order", res, 0, "  named: 1", "    1 %s" % last)
+        expect_run(f, "route with no OUT_DIR", run([kpy, pcblib, "route", pcb], env=env), 2, "give OUT_DIR")
+    return f
+
+
+def test_c4a_kicad_build_checkpoint(ctx):
+    """build.py: with no stages named, the fab stage runs only while the board checkpoint is recorded for the
+    board as built ("board checkpoint board:<hash>" on the 'Checkpoints:' line of design/status.md, the hash the
+    board's meaning hash), so a full rebuild during routing, or after a later board change, writes no order
+    files and says why; named, fab.py stops on the same test unless the user's decision is passed. When
+    design/stackup.csv exists, the board's stack-up is compared with it after the board stage, and a difference
+    stops the build."""
+    ctx.need_cli()
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = ctx.fx.make_project(os.path.join(tmp, "p"))
+        status = os.path.join(proj, "design", "status.md")
+        fwrite(status, fread(status).replace("; board checkpoint", ""))
+        out = os.path.join(proj, "hardware", "fab")
+        pcb = os.path.join(proj, "hardware", "fixture.kicad_pcb")
+        res = build_run(proj)
+        expect_run(f, "a full build before the board checkpoint", res, 0, "fab skipped: ",
+                   "the board checkpoint is not recorded", "done: sch erc netlist bom board")
+        expect(f, not os.path.exists(out), "order files were written before the board checkpoint")
+        res = build_run(proj, "fab")
+        expect_run(f, "the fab stage named before the board checkpoint", res, 1, "the board checkpoint is not recorded",
+                   "Nothing written")
+        expect(f, not os.path.exists(out), "fab.py wrote order files before the board checkpoint")
+        res = build_run(proj, "fab", "--waive", "DC-001")
+        expect_run(f, "fab before the board checkpoint under the user's decision", res, 0, "WAIVED by DC-001",
+                   "Consistency (FB-01): pass")
+        shutil.rmtree(out)
+        # a checkpoint item with no board hash is not tied to a board: skipped, and fab.py stops
+        fwrite(status, fread(status).replace("3D sign-off", "3D sign-off; board checkpoint 2026-01-02 DC-001"))
+        res = build_run(proj)
+        expect_run(f, "a full build with a board checkpoint that has no hash", res, 0,
+                   "fab skipped: the board checkpoint is recorded with no board hash", "done: sch erc netlist bom board")
+        expect(f, not os.path.exists(out), "order files were written under a board checkpoint with no hash")
+        # recorded for the board as built: the full build writes the order files
+        digest = checkpoint_board(ctx, proj, pcb)
+        res = build_run(proj)
+        expect_run(f, "a full build with the board checkpoint for this board", res, 0, "Consistency (FB-01): pass",
+                   "done: sch erc netlist bom board fab")
+        # a later change to the board (here the generator's): the full build skips fab again and says why
+        gen = os.path.join(proj, "scripts", "gen_pcb.py")
+        fwrite(gen, fread(gen).replace('FAULT = ""', 'FAULT = "thin_track"', 1))
+        res = build_run(proj)
+        expect_run(f, "a full build after a later board change", res, 0,
+                   "fab skipped: the board changed since the board checkpoint: the checkpoint records board:%s" % digest,
+                   "this board is board:", "done: sch erc netlist bom board")
+        expect_run(f, "the fab stage named after a later board change", build_run(proj, "fab"), 1,
+                   "the board changed since the board checkpoint", "Nothing written")
+        fwrite(gen, fread(gen).replace('FAULT = "thin_track"', 'FAULT = ""', 1))
+        # the stack-up record in force against the board, after the board stage (board_check.py beside build.py,
+        # as the setup copy puts every skill script there; the fixture copies only some)
+        shutil.copy(os.path.join(ctx.scripts, "board_check.py"), os.path.join(proj, SK, "board_check.py"))
+        os.makedirs(os.path.join(proj, "datasheets"))
+        fwrite(os.path.join(proj, "datasheets", "maker_stackup_2l_2026-01-02.txt"), "record\n")
+        fwrite(os.path.join(proj, "design", "stackup.csv"), "layer,kind,thickness_mm,material,dk,source\n"
+               ",board,1.6,STD-2L,,datasheets/maker_stackup_2l_2026-01-02.txt\nF.Cu,copper,0.035,,,\n"
+               "dielectric 1,core,1.53,FR4,4.5,\nB.Cu,copper,0.035,,,\n")
+        res = build_run(proj, "board")
+        expect_run(f, "the board stage with a stack-up record the board does not hold", res, 1,
+                   "FAIL design/stackup.csv stackup", "the board file has no stack-up",
+                   "stack-up of fixture.kicad_pcb against design/stackup.csv failed")
+        os.remove(os.path.join(proj, "design", "stackup.csv"))
+        expect_run(f, "the board stage with no stack-up record", build_run(proj, "board"), 0, "done: board")
+    return f
+
+
+SCRIPT_TESTS += [
+    ("C4a KiCad pcblib: route --plan prints the order without routing", test_c4a_kicad_route_plan),
+    ("C4a KiCad build.py: no order files before the board checkpoint; the stack-up after the board stage",
+     test_c4a_kicad_build_checkpoint),
+]
+
+SCRIPT_TESTS += [
+    ("C4a project_settings: rule order, keyed objects, disallow, inherited figures, presets, colours", test_c4a_rules),
+    ("C4a KiCad pcblib: rounding, rule and floor-plan readers, part copper, zones, fonts, park, footprints",
+     test_c4a_kicad_units),
+    ("C4a KiCad pcblib: generator with fixed copper, review layers, order, trace, plane drop, read-back",
+     test_c4a_kicad_generator),
+    ("C4a schlib: the firmware page from firmware/instructions.md", test_c4a_firmware_page),
+    ("C4a build.py: --record by command after the checks, the moved-track diff, the DNP BOM column",
+     test_c4a_build_record_bom),
+]
+# ======================================================================== end of C4a section
+
+
+# ======================================================================== board release: checks and outputs (C4b) section
+# board_check.py, hwcommon.py, fab.py, table_check.py, sch_check.py, spice.py, worstcase.py, the Swift tools.
+# Only the C4b fold worker adds tests here.
+
+# ------------------------------------------------ C4b: hwcommon (accepted DRC items, firmware file, tables)
+# The row forms of design/drc-accepted.csv and their problems, a row whose item has gone, expected notes
+# that have gone, the firmware instructions file and its old place, and superseded rows.
+
+def test_c4h_hwcommon(ctx):
+    """hwcommon: drc-accepted.csv rows keyed as the report keys its items (a description that holds " at ",
+    two items in either order, a via-count item by rule and net), the row problems, a row whose item has gone,
+    an expected note gone, the firmware file and its old place, and a superseded row only with its decision."""
+    f = []
+    h = ctx.h
+    one = {"type": "silk_overlap", "description": "Silkscreen clearance",
+           "items": [{"description": "Text at the edge at R1 on F.Silkscreen", "pos": {"x": 10.004, "y": 20.0}}]}
+    two = {"type": "clearance", "description": "Clearance violation",
+           "items": [{"description": "Pad 1 of R1 on F.Cu", "pos": {"x": 1, "y": 2}},
+                     {"description": "Track [/A] on F.Cu", "pos": {"x": 3, "y": 4}}]}
+    vias = {"type": "too_many_vias", "description": "Too many vias on a connection (rule 'x' max count 0; actual 1)",
+            "items": [{"description": "Pad 2 [/RX] of R39 on F.Cu", "pos": {"x": 5, "y": 6}}]}
+    rows = []
+    for v in (one, two, vias):
+        r = h.accepted_row_text(v)
+        r["decision"] = "DC-001"
+        key, bad = h.drc_row_key(r)
+        expect(f, bad == "" and key == h.drc_key(v), "the row written for %s does not key back to it: %r, %r"
+               % (v["type"], key, bad))
+        r["_key"] = key
+        rows.append(r)
+    expect(f, rows[0]["description"] == "Text at the edge at R1 on F.Silkscreen" and rows[0]["position"] == "10 20",
+           "the one-item row: %r" % rows[0])
+    swapped = dict(two, items=list(reversed(two["items"])))
+    acc, other, gone = h.split_accepted([one, swapped, vias], rows)
+    expect(f, len(acc) == 3 and not other and not gone, "the three items, two in the other order: %d %d %d"
+           % (len(acc), len(other), len(gone)))
+    moved = dict(one, items=[dict(one["items"][0], pos={"x": 10.02, "y": 20.0})])
+    more = dict(vias, description=vias["description"].replace("actual 1", "actual 2"))
+    acc, other, gone = h.split_accepted([moved, two, more], rows)
+    expect(f, len(acc) == 1 and len(other) == 2 and [r["type"] for r in gone] == ["silk_overlap", "too_many_vias"],
+           "a moved item and one via more: accepted %d, other %d, gone %r" % (len(acc), len(other), [r["type"] for r in gone]))
+    acc, other, gone = h.split_accepted([two, two], rows)
+    expect(f, len(acc) == 1 and len(other) == 1, "one row accepted two identical items")
+    with tempfile.TemporaryDirectory() as tmp:
+        cols = ",".join(h.TABLES["drc-accepted.csv"])
+        fwrite(os.path.join(tmp, "drc-accepted.csv"), cols + "\n"
+               "silk_overlap,Text on F.Silkscreen,10 20,,,,DC-001\n"
+               "silk_overlap,Text on F.Silkscreen,10.001 20,,,,DC-001\n"
+               ",x,1 2,,,,DC-001\n"
+               "clearance,,,Pad 1 of R1 on F.Cu,,,DC-001\n"
+               "text_height,Text,1 2,,,,waived\n"
+               "too_many_vias,,,,,/RX,DC-001\n")
+        got, problems = h.drc_accepted(tmp)
+        text = " | ".join(problems)
+        for want in ("line 3: the same item as line 2", "line 4: no type", "line 5: items: write each as",
+                     "line 6:", "line 7: a via-count item needs rule"):
+            expect(f, want in text, "drc-accepted.csv problems lack %r: %s" % (want, text))
+        expect(f, h.drc_accepted(os.path.join(tmp, "none")) == ([], []), "a missing drc-accepted.csv is not no rows")
+        # expected notes: one gone is listed
+        exp = [("No pad found for pin 4", "Footprint J1", "DC-001"), ("Missing pad", "Footprint J2", "DC-002")]
+        expect(f, h.expected_missing(exp, exp[:1]) == exp[1:], "an expected note gone was not listed")
+        # the firmware file: the new place, the old place told to move, neither
+        expect(f, h.firmware_instructions(tmp) == os.path.join(tmp, "firmware", "instructions.md"),
+               "the firmware file is not firmware/instructions.md under the root")
+        os.makedirs(os.path.join(tmp, "design"))
+        fwrite(os.path.join(tmp, "design", "firmware.md"), "# Firmware instructions\n")
+        try:
+            h.firmware_instructions(tmp)
+            f.append("a project with only design/firmware.md was not told to move it")
+        except h.ProjectError as e:
+            expect(f, "move the file to firmware/instructions.md" in str(e), "the move message: %s" % e)
+        os.makedirs(os.path.join(tmp, "firmware"))
+        fwrite(os.path.join(tmp, "firmware", "instructions.md"), "# Firmware instructions\n")
+        expect(f, h.firmware_instructions(tmp).endswith(os.path.join("firmware", "instructions.md")),
+               "with both files the new one is not used")
+    expect(f, h.superseded({"variant": "superseded by DC-004"}) and not h.superseded({"variant": "superseded"})
+           and not h.superseded({"variant": "not fitted"}) and h.superseded({"confirmed": "Superseded (DC-010)"}),
+           "superseded rows: the cell must start with the word and name a DC- decision")
+    for name in ("floorplan.csv", "stackup.csv", "impedance.csv", "drc-accepted.csv"):
+        expect(f, name in h.TABLES, "hwcommon.TABLES lacks %s" % name)
+    return f
+
+
+SCRIPT_TESTS += [
+    ("C4b hwcommon: accepted DRC rows, expected notes gone, the firmware file, superseded rows", test_c4h_hwcommon),
+]
+# ------------------------------------------------ end of C4b hwcommon
+
+# ------------------------------------------------ C4b: table_check, sch_check, spice, Swift tools
+def c4t(ctx, proj, *args):
+    """table_check.py on a project."""
+    return chk(ctx, "table_check.py", *(list(args) + ["--project", proj]))
+
+
+def c4t_rows(ctx, proj, name, change):
+    """Read design/<name>, let change(rows) edit the list, and write it back in the template's columns."""
+    path = os.path.join(proj, "design", name)
+    rows = ctx.h.read_table(path)
+    change(rows)
+    ctx.h.write_table(path, name, rows)
+
+
+def c4t_add(text):
+    """A change for c4t_rows that appends rows given as CSV text in the table's columns."""
+    def change(rows):
+        import csv as _csv
+        import io as _io
+        rows += list(_csv.DictReader(_io.StringIO(text)))
+    return change
+
+
+C4T_LOG_EXTRA = """
+## Keep the fuse note off the silkscreen (DC-003)
+Kind: waiver
+Decided by: user
+Date: 2026-01-03
+Stage: ST6
+Options: none
+Reason: follows DC-001
+Affects: requirements none; parts none; schematic none; board none; cost none
+Status: closed (done, DC-001)
+"""
+
+
+def test_c4t_briefs(ctx):
+    """table_check briefs: every DC- on a brief's "Decisions in force:" line is in force in the log; every
+    other DC-, FD- and DS- the brief cites is in its file."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        briefs = os.path.join(proj, "design", "briefs")
+        expect_run(f, "briefs with no briefs folder", c4t(ctx, proj, "briefs"), 0, "design/briefs/ not present",
+                   "briefs: pass")
+        os.makedirs(briefs)
+        with open(os.path.join(proj, "design", "decisions.md"), "a", encoding="utf-8") as fh:
+            fh.write(C4T_LOG_EXTRA)
+        good = "# Brief BR-03-01: input\n\nDecisions in force: DC-001 no fuse.\nSee DC-003, FD-001 and DS-001.\n"
+        fwrite(os.path.join(briefs, "BR-03-01.md"), good)
+        expect_run(f, "a clean brief", c4t(ctx, proj, "briefs"), 0, "briefs: 1", "briefs: pass")
+        faults = (
+            ("a closed decision given as in force", "Decisions in force: DC-001, DC-003.\n",
+             "DC-003 is given as in force, but its Status"),
+            ("a decision not in the log", "Decisions in force: DC-001.\nAs DC-009 says.\n",
+             "DC-009 is not in design/decisions.md"),
+            ("a finding not in the table", "Decisions in force: DC-001.\nFix FD-009.\n", "FD-009 is not in design/findings.csv"),
+            ("a datasheet row not in the table", "Decisions in force: DC-001.\nRow DS-099.\n",
+             "DS-099 is not in design/compliance.csv"),
+        )
+        for what, text, want in faults:
+            fwrite(os.path.join(briefs, "BR-03-01.md"), "# Brief BR-03-01: input\n\n" + text)
+            expect_run(f, "briefs with " + what, c4t(ctx, proj, "briefs"), 1, want, "briefs: FAIL")
+        fwrite(os.path.join(briefs, "BR-03-01.md"), good)
+        fwrite(os.path.join(briefs, "notes.md"), "nothing\n")
+        expect_run(f, "briefs with a file not named as a brief", c4t(ctx, proj, "briefs"), 1,
+                   "design/briefs/notes.md: name a brief BR-<sprint>-<n>.md")
+    return f
+
+
+def test_c4t_scan_keys(ctx):
+    """table_check scan: a tracked file deleted from the working tree is listed, not read; a reviewed hit
+    keyed by its line hash stays accepted when lines above it move; scratch paths in briefs, reports and
+    progress notes are allowed and counted."""
+    import hashlib
+    f = []
+    head = "file,line,kind,reason,decided_by\n"
+    temp = "/" + "var/folders/" + "ab/cdef0123/T/run-1"
+    scratch = "." + "hwtmp/"
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        out_dir = os.path.join(proj, "out")
+        os.makedirs(out_dir)
+        line = "the tool wrote to %s once" % temp
+        fwrite(os.path.join(out_dir, "notes.txt"), "first line\n%s\n" % line)
+        key = "h:" + hashlib.sha256(line.strip().encode("utf-8")).hexdigest()[:12]
+        args = ("scan", out_dir)
+        expect_run(f, "scan prints the line key", c4t(ctx, proj, *args), 1,
+                   "FOUND out/notes.txt:2: machine path", "(line key %s)" % key)
+        rev = os.path.join(proj, "design", "scan-reviewed.csv")
+        fwrite(rev, head + "out/notes.txt,%s,machine path,a system folder,user\n" % key)
+        expect_run(f, "a hit reviewed by its line key", c4t(ctx, proj, *args), 0, "findings 0",
+                   "REVIEWED out/notes.txt:%s: machine path" % key)
+        fwrite(os.path.join(out_dir, "notes.txt"), "a new first line\nfirst line\n%s\n" % line)
+        expect_run(f, "the reviewed hit after a line was added above it", c4t(ctx, proj, *args), 0, "findings 0")
+        fwrite(rev, head + "out/notes.txt,h:000000000000,machine path,a system folder,user\n")
+        expect_run(f, "a line key that matches nothing", c4t(ctx, proj, *args), 1, "nothing is found there now",
+                   "FOUND out/notes.txt:3: machine path")
+        fwrite(rev, head + "out/notes.txt,h:xyz,machine path,a system folder,user\n")
+        expect_run(f, "a line key that is no hash", c4t(ctx, proj, *args), 1, "is not a number or a line hash")
+        os.remove(rev)
+        shutil.rmtree(out_dir)
+        # scratch paths in the work records are history
+        for folder in ("briefs", "reports", "progress"):
+            os.makedirs(os.path.join(proj, "design", folder), exist_ok=True)
+            fwrite(os.path.join(proj, "design", folder, "BR-03-01.md"),
+                   "Built the probe in %sBR-03-01/probe/alpha.kicad_sch\n" % scratch)
+        recs = [os.path.join(proj, "design", x) for x in ("briefs", "reports", "progress")]
+        expect_run(f, "scratch paths in briefs, reports and progress notes", c4t(ctx, proj, "scan", *recs), 0,
+                   "scratch paths in the work records", "allowed: 3", "scan: pass")
+        os.makedirs(os.path.join(proj, "docs"), exist_ok=True)
+        fwrite(os.path.join(proj, "docs", "notes.md"), "Built the probe in %sBR-03-01/probe/alpha.kicad_sch\n" % scratch)
+        expect_run(f, "the same scratch path in a kept document", c4t(ctx, proj, "scan", os.path.join(proj, "docs")), 1,
+                   "notes.md:1: scratch folder path")
+        os.remove(os.path.join(proj, "docs", "notes.md"))
+        # a tracked file deleted from the working tree
+        if run(["git", "--version"])[0] != 0:
+            raise Skip("git is not installed")
+        g = ["git", "-C", proj, "-c", "user.name=fixture", "-c", "user.email=fixture", "-c", "commit.gpgsign=false"]
+        run(g + ["init", "-q"])
+        run(g + ["add", "-A"])
+        made = run(g + ["commit", "-q", "-m", "fixture"])
+        expect(f, made[0] == 0, "git commit in the fixture: %r" % (made,))
+        os.remove(os.path.join(proj, "README.md"))
+        res = c4t(ctx, proj, "scan")
+        expect(f, "Traceback" not in res[1] and "not in the working tree (tracked by git, deleted here; not read): 1"
+               in res[1] and "  README.md" in res[1], "scan with a tracked file deleted: %r" % (res,))
+    return f
+
+
+def test_c4t_constraints(ctx):
+    """table_check constraints: a net name not in the netlist fails with a hint; dru:netclass Default counts
+    from the project file with no rule of that name; a rule no row names fails."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        c4t_rows(ctx, proj, "constraints.csv", c4t_add(
+            "id,from,kind,objects,limit,enforced_by,sufficiency,standard_or_own,note\n"
+            "CN-015,user,net_length,/VIN,20,check:net_length CN-015,whole,own figure,\n"))
+        expect_run(f, "a net that is not in the netlist", c4t(ctx, proj, "constraints"), 1,
+                   "CN-015 (line 16): net /VIN is not in the netlist (did you mean +VIN?)")
+        c4t_rows(ctx, proj, "constraints.csv", lambda rows: rows[-1].update(objects="+VIN"))
+        expect_run(f, "the net named as the netlist names it", c4t(ctx, proj, "constraints"), 0, "constraints: pass")
+        hw = os.path.join(proj, "hardware")
+        pro = [x for x in os.listdir(hw) if x.endswith(".kicad_pro")][0]
+        dru = os.path.join(hw, pro[:-len(".kicad_pro")] + ".kicad_dru")
+        classes = json.loads(fread(os.path.join(hw, pro)))["net_settings"]["classes"]
+        default = [c for c in classes if c["name"] == "Default"][0]["clearance"]
+        rules = ('(version 1)\n(rule "fab: track width"\n\t(constraint track_width (min 0.127mm)))\n'
+                 '(rule "netclass Power clearance"\n\t(condition "A.hasNetclass(\'Power\')")\n'
+                 '\t(constraint clearance (min 0.4mm)))\n')
+        fwrite(dru, rules)
+        c4t_rows(ctx, proj, "constraints.csv", c4t_add(
+            "id,from,kind,objects,limit,enforced_by,sufficiency,standard_or_own,note\n"
+            "CN-016,user,clearance,/SWDIO,%s,dru:netclass Default,whole,own figure,\n" % default))
+        expect_run(f, "dru:netclass Default with no rule of that name", c4t(ctx, proj, "constraints"), 0,
+                   "the Default class taken from the project file for CN-016", "constraints: pass")
+        c4t_rows(ctx, proj, "constraints.csv", lambda rows: rows[-1].update(limit=str(default * 10)))
+        expect_run(f, "dru:netclass Default above the class value", c4t(ctx, proj, "constraints"), 1,
+                   "rule 'netclass Default clearance' is not in the rule file")
+        c4t_rows(ctx, proj, "constraints.csv", lambda rows: rows[-1].update(limit=str(default)))
+        fwrite(dru, rules + '(rule "old keep-out"\n\t(constraint clearance (min 1mm)))\n')
+        expect_run(f, "a rule no row names", c4t(ctx, proj, "constraints"), 1,
+                   "rule 'old keep-out' in the rule file: no constraint row names it")
+    return f
+
+
+def test_c4t_fabcap(ctx):
+    """table_check fabcap: a source may be a file in the repository, or a provisional value under a
+    decision before the board checkpoint; a chosen stack-up needs its dated record and a read price; the
+    board's SMD pads are compared with min_smd_pad, and small holes listed against small_hole_fee."""
+    f = []
+    head = "item,manufacturer_value,source_url,read_on,service_level,rule_value,note\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        ds = os.path.join(proj, "datasheets")
+        os.makedirs(ds)
+        fwrite(os.path.join(ds, "maker-capabilities.txt"), "minimum pad 0.2 mm\n")
+
+        def cap(row):
+            c4t_rows(ctx, proj, "fab-capabilities.csv", c4t_add(head + row))
+        cap("min_smd_pad,0.1,datasheets/maker-capabilities.txt,2026-01-02,standard,,\n")
+        expect_run(f, "a source that is a file in the repository", c4t(ctx, proj, "fabcap"), 0,
+                   "SMD pads compared with min_smd_pad 0.1 mm", "below it: 0", "fabcap: pass")
+        c4t_rows(ctx, proj, "fab-capabilities.csv", lambda rows: rows[-1].update(source_url="datasheets/gone.txt"))
+        expect_run(f, "a source file that is not there", c4t(ctx, proj, "fabcap"), 1, "source_url 'datasheets/gone.txt'")
+        c4t_rows(ctx, proj, "fab-capabilities.csv", lambda rows: rows[-1].update(source_url="provisional: DC-001"))
+        expect_run(f, "a provisional value under a decision", c4t(ctx, proj, "fabcap"), 0,
+                   "provisional values (under a decision", "fabcap: pass")
+        expect_run(f, "a provisional value at the board checkpoint", c4t(ctx, proj, "fabcap", "--stage", "ST11"), 1,
+                   "a provisional value is not a source from the board checkpoint")
+        c4t_rows(ctx, proj, "fab-capabilities.csv", lambda rows: rows[-1].update(source_url="provisional: DC-077"))
+        expect_run(f, "a provisional value under a decision not in the log", c4t(ctx, proj, "fabcap"), 1,
+                   "DC-077 is not in design/decisions.md")
+        c4t_rows(ctx, proj, "fab-capabilities.csv", lambda rows: rows[-1].update(source_url="from user",
+                                                                                manufacturer_value="5"))
+        expect_run(f, "pads smaller than the maker's min_smd_pad", c4t(ctx, proj, "fabcap"), 1,
+                   "below the maker's min_smd_pad 5 mm")
+        c4t_rows(ctx, proj, "fab-capabilities.csv", lambda rows: rows[-1].update(manufacturer_value="0.1"))
+        cap("small_hole_fee,10,from user,2026-01-02,standard,,a fee per board\n")
+        expect_run(f, "small holes listed against small_hole_fee", c4t(ctx, proj, "fabcap"), 0,
+                   "holes at or below the maker's small_hole_fee 10 mm (a fee applies; listed, not failed)")
+        # the chosen stack-up
+        stack = os.path.join(proj, "design", "stackup.csv")
+        record = "datasheets/stackup-4L_2026-01-02.pdf"
+        fwrite(os.path.join(proj, record), "%PDF-1.4\n")
+        fwrite(os.path.join(proj, record[:-4] + ".txt"), "4 layers, 7628 prepreg\n")
+        body = ("layer,kind,thickness_mm,material,dk,source\nboard,board,1.6,ST-4L-7628,,%s\n"
+                "F.Cu,copper,0.035,,,\nprepreg 1,prepreg,0.2,7628,4.4,\n")
+        fwrite(stack, body % record)
+        expect_run(f, "a stack-up with no price row", c4t(ctx, proj, "fabcap"), 1, "has no stackup_price row")
+        cap("stackup_price,12.5,from user,2026-01-02,standard,,per 5 boards\n")
+        expect_run(f, "a stack-up with its record and price", c4t(ctx, proj, "fabcap"), 0,
+                   "stack-up: 3 rows, ST-4L-7628; price rows: 1", "fabcap: pass")
+        undated = "datasheets/stackup-4L.pdf"
+        fwrite(os.path.join(proj, undated), "%PDF-1.4\n")
+        faults = (
+            ("a record with no date in its name", body % undated, "has no date in its name"),
+            ("a record outside datasheets/", body % "design/stackup.csv", "must be the stack-up record saved in datasheets/"),
+            ("a record with no text reading", body % record.replace("4L", "6L"), "must be the stack-up record"),
+            ("no material code", (body % record).replace("ST-4L-7628", ""), "names no material code"),
+            ("a first row that is not the board", "layer,kind,thickness_mm,material,dk,source\nF.Cu,copper,0.035,,,\n",
+             "the first row must be kind board"),
+            ("an unknown kind", (body % record).replace(",prepreg,", ",glass,"), "kind 'glass' is not one of"),
+            ("a dk that is no number", (body % record).replace("4.4", "about 4"), "dk 'about 4' is not a number"),
+        )
+        for what, text, want in faults:
+            fwrite(stack, text)
+            expect_run(f, "fabcap with " + what, c4t(ctx, proj, "fabcap"), 1, want)
+        fwrite(stack, body % record)
+        os.remove(os.path.join(proj, record[:-4] + ".txt"))
+        expect_run(f, "fabcap with a record and no text reading beside it", c4t(ctx, proj, "fabcap"), 1,
+                   "has no text reading beside it")
+    return f
+
+
+def test_c4t_text_counts(ctx):
+    """table_check text: a list number with a leading zero (L01) is no designator; "N parts" is compared
+    only when the line says it is a count of the board."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        note = os.path.join(proj, "notes.md")
+        fwrite(note, "Lessons L01 and C02 are list numbers.\nWe ordered 40 parts from the shop.\n")
+        expect_run(f, "text with list numbers and a count of something else", c4t(ctx, proj, "text", note), 0,
+                   "text: pass")
+        fwrite(note, "The board has 40 parts.\nL9 is not fitted here.\n")
+        expect_run(f, "text with a count of the board and an unknown designator", c4t(ctx, proj, "text", note), 1,
+                   "notes.md:1: says 40 parts", "notes.md:2: L9 is not a designator")
+    return f
+
+
+def test_c4t_superseded(ctx):
+    """Rows kept for the record after a part change (pins.csv confirmed, parts.csv variant "superseded by
+    DC-nnn"): stale, summary and parts-totals pass them over, and set-row takes an MPN to pick one of two
+    rows with one key. A compliance row "does not apply" under a decision is not compared with the design."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+
+        def old_pin(mark):
+            def change(rows):
+                for want in (("U1", "1"), ("J2", "4")):
+                    row = dict([r for r in rows if (r["designator"], r["pin"]) == want][0])
+                    row.update(mpn=row["mpn"] + "-OLD", confirmed=mark)
+                    rows.append(row)
+            return change
+
+        def old_part(mark):
+            def change(rows):
+                row = dict([r for r in rows if r["refs"] == "R5"][0])
+                row.update(mpn="RES-OLD-0603", variant=mark)
+                rows.append(row)
+            return change
+        pins_clean = fread(os.path.join(proj, "design", "pins.csv"))
+        parts_clean = fread(os.path.join(proj, "design", "parts.csv"))
+        c4t_rows(ctx, proj, "pins.csv", old_pin("no"))
+        c4t_rows(ctx, proj, "parts.csv", old_part(""))
+        expect_run(f, "stale with old rows not marked", c4t(ctx, proj, "stale"), 1,
+                   "pins.csv U1 pin 1: taken from BUCK-1-OLD", "parts.csv R5: MPN RES-OLD-0603")
+        expect_run(f, "summary with an old pin row not marked", c4t(ctx, proj, "summary"), 0,
+                   "J2 (HDR-1X06-127) 2 of 6, J2 (HDR-1X06-127-OLD) 1 of 1")
+        expect_run(f, "parts-totals with an old row not marked", c4t(ctx, proj, "parts-totals"), 0,
+                   "designators in more than one row: 1")
+        fwrite(os.path.join(proj, "design", "pins.csv"), pins_clean)
+        fwrite(os.path.join(proj, "design", "parts.csv"), parts_clean)
+        c4t_rows(ctx, proj, "pins.csv", old_pin("superseded by DC-001"))
+        c4t_rows(ctx, proj, "parts.csv", old_part("superseded by DC-001"))
+        expect_run(f, "stale with superseded rows", c4t(ctx, proj, "stale"), 0,
+                   "superseded rows (kept for the record, a DC- decision named; not compared): 3", "stale: pass")
+        expect_run(f, "summary with a superseded pin row", c4t(ctx, proj, "summary"), 0,
+                   "unconfirmed pin rows, connectors: J1 0 of 2, J2 2 of 6")
+        expect_run(f, "parts-totals with a superseded row", c4t(ctx, proj, "parts-totals"), 0,
+                   "superseded rows (kept for the record", "designators in more than one row: 0")
+        expect_run(f, "set-row on a key two rows share", c4t(ctx, proj, "set-row", "pins.csv", "J2,4", "confirmed=yes"), 2,
+                   "add the MPN as one more part of the key")
+        expect_run(f, "set-row with the MPN in the key",
+                   c4t(ctx, proj, "set-row", "pins.csv", "J2,4,HDR-1X06-127", "confirmed=yes"), 0, "changed",
+                   "confirmed: no -> yes")
+        rows = [r for r in ctx.h.read_table(os.path.join(proj, "design", "pins.csv"))
+                if (r["designator"], r["pin"]) == ("J2", "4")]
+        expect(f, [(r["mpn"], r["confirmed"]) for r in rows] == [("HDR-1X06-127", "yes"),
+                                                                 ("HDR-1X06-127-OLD", "superseded by DC-001")],
+               "set-row with the MPN changed the wrong row: %r" % rows)
+        # a compliance row that does not apply, under a decision, names a part no longer fitted
+
+        def gone(decision):
+            def change(rows):
+                row = dict(rows[0])
+                row.update(id="DS-090", designator="U9", schematic_result="does not apply", decision=decision)
+                rows.append(row)
+            return change
+        comp_clean = fread(os.path.join(proj, "design", "compliance.csv"))
+        c4t_rows(ctx, proj, "compliance.csv", gone(""))
+        expect_run(f, "stale with a row about a part not fitted", c4t(ctx, proj, "stale"), 1,
+                   "DS-090: designator U9 is not in the design")
+        fwrite(os.path.join(proj, "design", "compliance.csv"), comp_clean)
+        c4t_rows(ctx, proj, "compliance.csv", gone("DC-001"))
+        expect_run(f, "stale with that row under a decision", c4t(ctx, proj, "stale"), 0,
+                   "\"does not apply\" under a DC- decision, not compared: 1", "stale: pass")
+    return f
+
+
+def test_c4t_stale_constraints(ctx):
+    """table_check stale: designators named in constraints.csv objects are in the design."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        expect_run(f, "stale on the clean fixture", c4t(ctx, proj, "stale"), 0, "designators named in constraints.csv: ")
+        c4t_rows(ctx, proj, "constraints.csv", c4t_add(
+            "id,from,kind,objects,limit,enforced_by,sufficiency,standard_or_own,note\n"
+            "CN-015,user,distance,U9.1; C1.1,5,check:distance CN-015,whole,own figure,\n"))
+        expect_run(f, "stale with a constraint on a part not in the design", c4t(ctx, proj, "stale"), 1,
+                   "constraints.csv CN-015: objects name U9, which is not in the design")
+    return f
+
+
+C4T_README = """# Datasheets
+| file | part |
+|---|---|
+| BUCK-1.pdf | regulator |
+| refdesign/ | the regulator maker's reference design, as published |
+"""
+
+
+def test_c4t_datasheets_folders(ctx):
+    """table_check datasheets: sub-folders are read; a README line naming the folder covers its files; a
+    document there needs its text extract; a file that is no document is listed with its path."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        ds = os.path.join(proj, "datasheets")
+        os.makedirs(os.path.join(ds, "refdesign"))
+        for rel, text in (("README.md", C4T_README), ("BUCK-1.pdf", "%PDF-1.4\n"), ("BUCK-1.txt", "text\n"),
+                          ("refdesign/guide.pdf", "%PDF-1.4\n"), ("refdesign/guide.txt", "text\n"),
+                          ("refdesign/board.step", "ISO-10303-21;\n")):
+            fwrite(os.path.join(ds, *rel.split("/")), text)
+        expect_run(f, "datasheets with a sub-folder", c4t(ctx, proj, "datasheets"), 0,
+                   "documents: 2; text extracts: 2", "sub-folder files that are no document (listed): 1",
+                   "  datasheets/refdesign/board.step", "datasheets: pass")
+        fwrite(os.path.join(ds, "refdesign", "notes.pdf"), "%PDF-1.4\n")
+        expect_run(f, "a document in a sub-folder with no extract", c4t(ctx, proj, "datasheets"), 1,
+                   "datasheets/refdesign/notes.pdf: no text extract")
+        os.remove(os.path.join(ds, "refdesign", "notes.pdf"))
+        fwrite(os.path.join(ds, "README.md"), C4T_README.replace("| refdesign/ | the regulator maker's reference "
+                                                                 "design, as published |\n", ""))
+        expect_run(f, "a sub-folder no README line names", c4t(ctx, proj, "datasheets"), 1,
+                   "datasheets/refdesign/guide.pdf: no line in datasheets/README.md names it",
+                   "datasheets/refdesign/board.step: not a document or a text extract")
+    return f
+
+
+def test_c4t_combined_pass(ctx):
+    """table_check compliance --staged: a combined pass writes <MPN>_combined.csv, each row with its own
+    perspective in its id."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        passes = os.path.join(proj, "design", "passes")
+        os.makedirs(passes)
+        path = os.path.join(passes, "BUCK-1_combined.csv")
+        base = dict((c, "") for c in ctx.h.TABLES["compliance.csv"])
+        base.update(designator="U1", mpn="BUCK-1", datasheet="BUCK-1.pdf", revision="A", section="6 Specifications",
+                    page="4", kind="must", category="operating", text="Input from 4.5 V to 60 V", schematic_result="met",
+                    found_by="pass")
+        rows = [dict(base, id="logical-1", perspective="logical"), dict(base, id="electrical-1", perspective="electrical"),
+                dict(base, id="physical-1", perspective="physical")]
+        ctx.h.write_table(path, "compliance.csv", rows)
+        expect_run(f, "a combined staging file", c4t(ctx, proj, "compliance", "--staged", path), 0,
+                   "staged rows checked (before the merge): BUCK-1_combined.csv", "compliance: pass")
+        rows[1]["id"] = "combined-2"
+        ctx.h.write_table(path, "compliance.csv", rows)
+        expect_run(f, "a combined staging file with a row of no perspective", c4t(ctx, proj, "compliance", "--staged", path),
+                   1, "combined-2 (BUCK-1_combined.csv line 3): id must be electrical-<n>")
+        rows[1].update(id="electrical-1", perspective="physical")
+        ctx.h.write_table(path, "compliance.csv", rows)
+        expect_run(f, "a combined row whose id and perspective disagree", c4t(ctx, proj, "compliance", "--staged", path),
+                   1, "lacks electrical, the pass this staging file belongs to")
+    return f
+
+
+def test_c4t_log_append_requirements(ctx):
+    """table_check log-append: when Affects names the requirements, the requirements check runs again and
+    its result is printed."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        full = ("log-append", "--kind", "decision", "--by", "user", "--stage", "ST5", "--options", "a; b",
+                "--reason", "the user asked")
+        res = c4t(ctx, proj, *full, "--statement", "Keep the requirements", "--affects",
+                  "requirements none; parts none; schematic none; board none; cost none")
+        expect(f, res[0] == 0 and "requirements check" not in res[1], "log-append with no change to the "
+               "requirements ran the requirements check: %r" % (res,))
+        expect_run(f, "log-append with a change to the requirements",
+                   c4t(ctx, proj, *full, "--statement", "Raise the input range", "--affects",
+                       "requirements FR-01 range; parts none; schematic none; board none; cost none"), 0,
+                   "appended DC-004", "requirements check (Affects names the requirements): ")
+    return f
+
+
+def test_c4t_impact_reasons(ctx):
+    """table_check impact: decisions whose text cites a traced ID are traced, and the decisions that cite
+    those; waivers are marked."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        with open(os.path.join(proj, "design", "decisions.md"), "a", encoding="utf-8") as fh:
+            fh.write(C4T_LOG_EXTRA)
+        expect_run(f, "impact through the reasons", c4t(ctx, proj, "impact", "DS-003"), 0,
+                   "  decisions.md: DC-001: No input fuse on the bench board (in force)",
+                   "  decisions.md: DC-003 WAIVER: Keep the fuse note off the silkscreen",
+                   "decisions through their reasons: 2")
+    return f
+
+
+def test_c4t_summary_layout(ctx):
+    """table_check summary: the datasheet layout and grounding rows with no board result are counted, and
+    listed one by one from --stage ST9."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        line = "datasheet layout and grounding rows with no board result or not met, no DC- decision: "
+        expect_run(f, "summary before ST9", c4t(ctx, proj, "summary"), 0, line,
+                   "(listed one by one with --stage ST9 or later)")
+        res = c4t(ctx, proj, "summary", "--stage", "ST9")
+        expect_run(f, "summary at ST9", res, 0, line, "  DS-010 U1 7.4 Layout guidelines (grounding)",
+                   "  DS-011 U1 7.4 Layout guidelines (layout)")
+        c4t_rows(ctx, proj, "compliance.csv", lambda rows: [r.update(board_result="met") for r in rows
+                                                            if r["id"] == "DS-010"])
+        res = c4t(ctx, proj, "summary", "--stage", "ST9")
+        expect(f, "  DS-010 " not in res[1] and "  DS-011 " in res[1], "a row with a board result is still listed: %r"
+               % (res,))
+    return f
+
+
+def c4t_stacked(proj):
+    """Make U1's VIN pin of the check fixture a stacked pin on pads 1 and 5, as KiCad 10 writes it."""
+    hw = os.path.join(proj, "hardware")
+    sch = [os.path.join(hw, x) for x in os.listdir(hw) if x.endswith(".kicad_sch")][0]
+    text = fread(sch)
+    lib = text.index('(symbol "fx:BUCK"')
+    end = text.index('(symbol "fx:', lib + 10) if '(symbol "fx:' in text[lib + 10:] else len(text)
+    part = text[lib:end]
+    part = "".join(l + "\n" for l in part.split("\n")[:-1] if '(number "5")' not in l) + part.split("\n")[-1]
+    part = part.replace('(number "1")', '(number "[1,5]")')
+    fwrite(sch, text[:lib] + part + text[end:])
+    c4t_rows_plain(os.path.join(proj, "design", "pins.csv"),
+                   lambda rows: [r.update(name="VIN") for r in rows if (r["designator"], r["pin"]) == ("U1", "5")])
+
+
+def c4t_rows_plain(path, change):
+    import importlib
+    h = importlib.import_module("hwcommon")
+    rows = h.read_table(path)
+    change(rows)
+    h.write_table(path, os.path.basename(path), rows)
+
+
+def test_c4t_sch_values_pins(ctx):
+    """sch_check: a stacked pin ([1,5]) stands for each of its pads; a value with a voltage rating
+    ("4.7u 100V") is read; a resistor into inputs only is no load in netload."""
+    f = []
+    sc = ctx.module("sch_check")
+    for text, unit, want in (("4.7u 100V", "F", 4.7e-6), ("100nF/50V", "F", 1e-7), ("10k, 50 V", "ohm", 1e4),
+                             ("4k7", "ohm", 4.7e3)):
+        got = sc.parse_value(text, unit)
+        expect(f, got is not None and abs(got - want) < want * 1e-9, "parse_value(%r) = %r, not %r" % (text, got, want))
+    numbers = getattr(sc, "pin_numbers", lambda n: [n])
+    expect(f, numbers("[1-2,27,38-40]") == ["1", "2", "27", "38", "39", "40"] and numbers("EP") == ["EP"],
+           "pin_numbers: %r" % (numbers("[1-2,27,38-40]"),))
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        sys.path.insert(0, ctx.scripts)
+        try:
+            c4t_stacked(proj)
+        finally:
+            sys.path.remove(ctx.scripts)
+        res = chk(ctx, "sch_check.py", "pins", "--project", proj)
+        expect_run(f, "pins with a stacked symbol pin", res, 0, "U1 pin 5 VIN: power_in, net /EN", "pins: pass")
+        expect(f, "[1,5]" not in res[1], "pins named the stacked pin as one: %r" % (res,))
+        expect_run(f, "netload with a resistor into an input", chk(ctx, "sch_check.py", "netload", "--project", proj,
+                                                                   "--rail", "+VIN=12"), 0,
+                   "+VIN (12 V): no resistor loads", "resistors into inputs only, not counted as a load: R3 (into /EN)")
+    return f
+
+
+def c4t_frames(spec):
+    """Draw module alpha of the S1 fixture as two frames on its own sheet: POWER (U101, R101) and LOAD
+    (C101, R104)."""
+    out = ""
+    for name, x0, x1 in (("POWER: REG-1", 38.1, 88.9), ("LOAD", 91.44, 139.7)):
+        out += ('  (rectangle (start %s 83.82) (end %s 119.38) (stroke (width 0) (type default)) (fill (type none)) '
+                '(uuid "%s"))\n' % (s1_n(x0), s1_n(x1), s1_uid("frame", name)))
+        out += '  (text %s (at %s 86.36 0) %s (uuid "%s"))\n' % (s1_q(name), s1_n(x0 + 2.54), S1_FONT % "",
+                                                                 s1_uid("ftext", name))
+    spec["extra"]["alpha"] = out
+    spec["module_rows"] = [("power", "frame:POWER", ""), ("load", "frame:LOAD", "")] + [
+        m for m in spec["modules"] if m[0] != "alpha"]
+    spec["module_nets"] = [("NET_A", "power;beta")]
+
+
+def c4t_frame_rows(proj, rows):
+    fwrite(os.path.join(proj, "design", "modules.csv"), "module,sheet,ref_block,purpose\n" + "".join(
+        "%s,%s,%s,fixture\n" % r for r in rows))
+
+
+def test_c4t_modules_frames(ctx):
+    """sch_check modules: modules drawn as frames on one sheet (modules.csv sheet "frame:<title>"); a part
+    belongs to the frame it is drawn in; a part outside every frame, and a frame no row names, fail."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = s1_project(os.path.join(tmp, "frames"), c4t_frames)
+        c4t_frame_rows(proj, [("power", "frame:POWER", ""), ("load", "frame:LOAD", ""),
+                              ("beta", "beta.kicad_sch", "200-299")])
+        expect_run(f, "modules drawn as frames", s1(ctx, proj, "modules"), 0,
+                   "modules drawn as frames: 2 on alpha.kicad_sch", "modules: pass")
+        c4t_frame_rows(proj, [("power", "frame:POWER", ""), ("beta", "beta.kicad_sch", "200-299")])
+        expect_run(f, "a frame no row names", s1(ctx, proj, "modules"), 1,
+                   "C101 is in frame 'LOAD', which no row of design/modules.csv names")
+        c4t_frame_rows(proj, [("power", "frame:POWER", ""), ("load", "frame:LOAD", ""), ("radio", "frame:RADIO", ""),
+                              ("beta", "beta.kicad_sch", "200-299")])
+        expect_run(f, "a frame row with no frame drawn", s1(ctx, proj, "modules"), 1,
+                   "module radio: no frame titled radio in the drawing")
+        c4t_frame_rows(proj, [("power", "frame:POWER", "300-309"), ("load", "frame:LOAD", ""),
+                              ("beta", "beta.kicad_sch", "200-299")])
+        expect_run(f, "a frame module with a block its parts are outside", s1(ctx, proj, "modules"), 1,
+                   "U101 is outside the block 300-309 of module power")
+        c4t_frame_rows(proj, [("power", "frame:POWER", ""), ("load", "frame:LOAD", ""),
+                              ("beta", "beta.kicad_sch", "200-299")])
+        expect_run(f, "modules --probe with frames", s1(ctx, proj, "modules", "--probe"), 2,
+                   "drawn as frames on one sheet have none to probe")
+        proj = s1_project(os.path.join(tmp, "outside"), s1_both(c4t_frames, s1_set("R104", at=(203.2, 101.6))))
+        c4t_frame_rows(proj, [("power", "frame:POWER", ""), ("load", "frame:LOAD", ""),
+                              ("beta", "beta.kicad_sch", "200-299")])
+        expect_run(f, "a part outside every frame", s1(ctx, proj, "modules"), 1,
+                   "R104 at (203.2, 101.6) is outside every frame")
+    return f
+
+
+def test_c4t_spice_parts(ctx):
+    """spice.py netlist --parts: the module's parts named by hand; a frame module needs it; run builds the
+    circuit again from the file's "* parts:" line."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = spice_proj(tmp)
+        fwrite(os.path.join(root, "design", "modules.csv"), "module,sheet,ref_block,purpose\ngain,frame:GAIN,,test\n")
+        expect_run(f, "a frame module with no --parts", spice(ctx, root, "netlist", "gain"), 2,
+                   "name its parts with --parts")
+        cir = os.path.join(root, "sim", "gain", "gain.cir")
+        if expect_run(f, "a frame module with --parts", spice(ctx, root, "netlist", "gain", "--parts", "R1;R2;U1"), 0,
+                      "sim/gain/gain.cir written"):
+            text = fread(cir)
+            expect(f, "\n* parts: R1 R2 U1\n" in text and "\nR3 " not in text and "\nR1 " in text,
+                   "the circuit file of the named parts:\n%s" % text)
+        expect_run(f, "--parts naming a part not in the netlist",
+                   spice(ctx, root, "netlist", "gain", "--parts", "R1,R99"), 2, "--parts names R99")
+        res = spice(ctx, root, "run", "gain")
+        expect(f, "name its parts with --parts" not in res[1] and "is not what spice.py netlist writes now" not in res[1],
+               "run did not build the circuit again from its parts line: %r" % (res,))
+    return f
+
+
+def c4t_pdf(path, rotate):
+    """A one-page PDF, MediaBox 300 x 100, black over its left third, with /Rotate."""
+    stream = b"0 0 0 rg 0 0 100 100 re f\n"
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Rotate %d /Contents 4 0 R >>" % rotate,
+            b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"endstream"]
+    out, offs = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offs.append(len(out))
+        out += b"%d 0 obj\n" % i + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + b"".join(b"%010d 00000 n \n" % o for o in offs)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    with open(path, "wb") as fh:
+        fh.write(out)
+    return path
+
+
+def c4t_png(path):
+    """(width, height, pixel(x, y) -> (r, g, b)) of an 8-bit RGB or RGBA PNG, read with zlib alone."""
+    import struct
+    import zlib
+    data = fread(path, "rb")
+    w, h, depth, color = struct.unpack(">IIBB", data[16:26])
+    pos, idat = 8, b""
+    while pos < len(data):
+        n, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        if kind == b"IDAT":
+            idat += data[pos + 8:pos + 8 + n]
+        pos += 12 + n
+    if depth != 8 or color not in (2, 6):
+        return w, h, None
+    bpp = 3 if color == 2 else 4
+    raw, rows, prev, k = zlib.decompress(idat), [], bytearray(w * bpp), 0
+    for _ in range(h):
+        ftype, line = raw[k], bytearray(raw[k + 1:k + 1 + w * bpp])
+        k += 1 + w * bpp
+        for i in range(len(line)):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if ftype == 1:
+                line[i] = (line[i] + a) & 255
+            elif ftype == 2:
+                line[i] = (line[i] + b) & 255
+            elif ftype == 3:
+                line[i] = (line[i] + (a + b) // 2) & 255
+            elif ftype == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(line)
+        prev = line
+    return w, h, lambda x, y: tuple(rows[y][x * bpp:x * bpp + 3])
+
+
+def test_c4t_pdfpage_rotate(ctx):
+    """pdfpage.swift: a page with /Rotate 90 renders as a reader shows it, its width and height swapped."""
+    if sys.platform != "darwin" or not shutil.which("swift"):
+        raise Skip("the PDF scripts are macOS only and need swift")
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for rotate, size, dark, light in ((0, (300, 100), (50, 50), (250, 50)), (90, (100, 300), (50, 50), (50, 250))):
+            pdf = c4t_pdf(os.path.join(tmp, "r%d.pdf" % rotate), rotate)
+            png = os.path.join(tmp, "r%d.png" % rotate)
+            res = run(["swift", os.path.join(ctx.scripts, "pdfpage.swift"), pdf, "1", png, "1"], cwd=tmp)
+            if not expect(f, res[0] == 0 and os.path.isfile(png), "pdfpage.swift /Rotate %d: %r" % (rotate, res)):
+                continue
+            w, h, px = c4t_png(png)
+            expect(f, (w, h) == size, "/Rotate %d: a %dx%d render, not %dx%d" % ((rotate, w, h) + size))
+            if px and (w, h) == size:
+                expect(f, max(px(*dark)) < 64 and min(px(*light)) > 192,
+                       "/Rotate %d: pixel %r is %r (dark wanted), %r is %r (light wanted)"
+                       % (rotate, dark, px(*dark), light, px(*light)))
+    return f
+
+
+SCRIPT_TESTS += [
+    ("table_check briefs: decisions in force and cited IDs", test_c4t_briefs),
+    ("table_check scan: deleted files, line keys, scratch paths in the work records", test_c4t_scan_keys),
+    ("table_check constraints: net names, the Default class, rules no row names", test_c4t_constraints),
+    ("table_check fabcap: repository and provisional sources, stack-up record, pads and holes", test_c4t_fabcap),
+    ("table_check text: list numbers and counts of the board", test_c4t_text_counts),
+    ("table_check: superseded rows in stale, summary, parts-totals and set-row", test_c4t_superseded),
+    ("table_check stale: designators named by constraints", test_c4t_stale_constraints),
+    ("table_check datasheets: sub-folders", test_c4t_datasheets_folders),
+    ("table_check compliance: a combined pass's staging file", test_c4t_combined_pass),
+    ("table_check log-append: the requirements check after a change to them", test_c4t_log_append_requirements),
+    ("table_check impact: through the reasons in the decision log", test_c4t_impact_reasons),
+    ("table_check summary: open layout and grounding rows", test_c4t_summary_layout),
+    ("sch_check: stacked pins, values with a voltage, resistors into inputs", test_c4t_sch_values_pins),
+    ("sch_check modules: modules drawn as frames on one sheet", test_c4t_modules_frames),
+    ("spice.py netlist --parts", test_c4t_spice_parts),
+    ("pdfpage.swift: page rotation", test_c4t_pdfpage_rotate),
+]
+
+
+def test_c4t_layout_phases(ctx):
+    """table_check compliance: a carried row needs its board result from the checkpoint at which it can first be
+    judged (placement checks at ST9, copper checks and rules at ST10, review verdicts at ST11); rows not due yet
+    are listed with their checkpoint, never skipped."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = check_proj(ctx, tmp)
+        placed, routed, reviewed = ("DS-013", "DS-015", "DS-017"), ("DS-010", "DS-011", "DS-012", "DS-014", "DS-016"), \
+            ("DS-018",)
+        fail = lambda i: "FAIL  %s (line" % i              # noqa: E731
+        res = c4t(ctx, proj, "compliance", "--stage", "ST8")
+        expect(f, res[0] == 0 and "carried row with no board result" not in res[1],
+               "a board result asked for before placement: %r" % (res,))
+        res = c4t(ctx, proj, "compliance", "--stage", "ST9")
+        expect_run(f, "compliance at the placement checkpoint", res, 1,
+                   "can be judged only from ST10 (the routed-board checkpoint): 5, listed, not failed before then: "
+                   "DS-010, DS-011, DS-012, DS-014, DS-016",
+                   "can be judged only from ST11 (the board review): 1, listed, not failed before then: DS-018",
+                   *[fail(i) for i in placed])
+        expect(f, not any(fail(i) in res[1] for i in routed + reviewed), "a routing or review row failed at ST9: %s"
+               % res[1])
+        c4t_rows(ctx, proj, "compliance.csv", lambda rows: [r.update(board_result="met") for r in rows if r["id"] in placed])
+        res = c4t(ctx, proj, "compliance", "--stage", "ST9")
+        expect_run(f, "compliance at ST9 with the placement rows judged", res, 0, "compliance: pass")
+        res = c4t(ctx, proj, "compliance", "--stage", "ST10")
+        expect_run(f, "compliance at the routed-board checkpoint", res, 1, *[fail(i) for i in routed])
+        expect(f, fail("DS-018") not in res[1] and "DS-018" in res[1], "the review row at ST10: %s" % res[1])
+        res = c4t(ctx, proj, "compliance", "--stage", "ST11")
+        expect_run(f, "compliance at the board checkpoint", res, 1, *[fail(i) for i in routed + reviewed])
+        res = c4t(ctx, proj, "summary", "--stage", "ST9")
+        expect_run(f, "summary at ST9 names each row's checkpoint", res, 0,
+                   "judged from ST10 (the routed-board checkpoint)", "judged from ST11 (the board review)")
+        # the phase follows the enforcers: a review verdict added to a placement row moves it to ST11
+        expect(f, ctx.h.layout_phase({"id": "DS-901", "carried_to": "CN-901"},
+                                     [{"id": "CN-901", "enforced_by": "check:distance CN-901"}]) == "ST9", "distance alone")
+        expect(f, ctx.h.layout_phase({"id": "DS-901", "carried_to": "CN-901;CN-902"},
+                                     [{"id": "CN-901", "enforced_by": "check:distance CN-901"},
+                                      {"id": "CN-902", "enforced_by": "review:BD-07"}]) == "ST11", "distance plus review")
+        expect(f, ctx.h.layout_phase({"id": "DS-901", "carried_to": "CN-901"},
+                                     [{"id": "CN-901", "enforced_by": "check:decouple_per_pin CN-901",
+                                       "objects": "U2.1=C3"}]) == "ST9", "decoupling by distance")
+        expect(f, ctx.h.layout_phase({"id": "DS-901", "carried_to": "CN-901"},
+                                     [{"id": "CN-901", "enforced_by": "check:decouple_per_pin CN-901",
+                                       "objects": "U2.1=C3;direct:yes"}]) == "ST10", "decoupling joined by track")
+    return f
+
+
+SCRIPT_TESTS += [
+    ("C4b table_check compliance: board results due by the checkpoint each row can be judged at",
+     test_c4t_layout_phases),
+]
+
+# ------------------------------------------------ end of C4b tables
+
+# ------------------------------------------------ C4b: fab.py
+# Accepted DRC items by key, an expected note that has gone, the not-fitted fault (parts not fitted never
+# reach an assembler), board counts and spares, the output folder fab.py owns, the assembly drawing's
+# designators, the project and rule files against the tables, and the order notes on a built board.
+
+C4F_REF_OLD = '(layer "F.Fab") (uuid "%s"))\']'
+C4F_REF_NEW = ('(layer "F.Fab") (uuid "%s"))\', \'(fp_text user "${REFERENCE}" (at 0 0 0) (layer "F.Fab") '
+               '(uuid "%s") (effects (font (size 0.5 0.5) (thickness 0.08))))\']')
+
+
+def c4f_item(desc, x, y):
+    return {"description": desc, "pos": {"x": x, "y": y}}
+
+
+def c4f_report():
+    """A DRC report with one item of each accepted form, and the expected parity note."""
+    return {"violations": [
+        {"type": "text_thickness", "severity": "warning", "description": "Text thickness out of range",
+         "items": [c4f_item("PCB text 'LICENCE' on B.Silkscreen", 129.6, 109.7)]},
+        {"type": "silk_overlap", "severity": "warning", "description": "Silkscreen clearance",
+         "items": [c4f_item("Segment of R11 on F.Silkscreen", 122.75, 89.61),
+                   c4f_item("Segment of R37 on F.Silkscreen", 122.76, 89.83)]},
+        {"type": "too_many_vias", "severity": "warning",
+         "description": "Too many vias on a connection (rule 'no vias' max count 0; actual 2)",
+         "items": [c4f_item("Pad 2 [/RX] of R39 on F.Cu", 1.0, 2.0)]}],
+        "unconnected_items": [],
+        "schematic_parity": [{"type": "net_conflict", "description": "No pad found for pin 4 in schematic",
+                              "items": [c4f_item("Footprint J1", 104.0, 104.7)]}]}
+
+
+C4F_NOTE = [("No pad found for pin 4", "Footprint J1", "DC-001")]
+
+
+def c4f_accepted(ctx):
+    """design/drc-accepted.csv accepting the three violations of c4f_report(), written in hwcommon's own
+    row form (so the test holds whatever separator the two-item form uses)."""
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    cols = ctx.h.TABLES["drc-accepted.csv"]
+    w.writerow(cols)
+    for v in c4f_report()["violations"]:
+        row = ctx.h.accepted_row_text(v)
+        row["decision"] = "DC-001"
+        w.writerow([row[c] for c in cols])
+    return buf.getvalue()
+
+
+def test_c4f_drc_accepted(ctx):
+    """fab.py accepts DRC items one by one from design/drc-accepted.csv: a new item, an accepted item at a new
+    place, one more via, and a row no longer reported each stop the order; an expected note that has gone does too."""
+    import copy
+    f = []
+    fab = ctx.module("fab", "fab_under_test")
+    with tempfile.TemporaryDirectory() as tmp:
+        fwrite(os.path.join(tmp, "decisions.md"), ctx.fx.DECISIONS_MD)
+        accepted = c4f_accepted(ctx)
+        expect(f, "text_thickness,PCB text 'LICENCE' on B.Silkscreen,129.6 109.7,,,,DC-001" in accepted.splitlines(),
+               "the one-item row form changed: %s" % accepted)
+        fwrite(os.path.join(tmp, "drc-accepted.csv"), accepted)
+        rows, bad = ctx.h.drc_accepted(tmp)
+        expect(f, bad == [] and len(rows) == 3, "drc-accepted.csv read with problems %r" % bad)
+        clean = fab.drc_review(c4f_report(), C4F_NOTE, rows)
+        expect(f, clean["problems"] == [] and len(clean["accepted"]) == 3 and len(clean["found"]) == 1,
+               "every accepted item and the expected note: problems %r" % [fab.describe(p) for p in clean["problems"]])
+        swapped = c4f_report()
+        swapped["violations"][1]["items"].reverse()
+        expect(f, fab.drc_review(swapped, C4F_NOTE, rows)["problems"] == [],
+               "a two-item item in the other order was not accepted")
+
+        def plant(change):
+            r = copy.deepcopy(c4f_report())
+            change(r)
+            return [p["type"] for p in fab.drc_review(r, C4F_NOTE, rows)["problems"]]
+        cases = (
+            ("an accepted item moved 1 mm", lambda r: r["violations"][0]["items"][0]["pos"].update(x=130.6),
+             ["text_thickness", "accepted_item_gone"]),
+            ("one item of a two-item item moved", lambda r: r["violations"][1]["items"][1]["pos"].update(y=90.33),
+             ["silk_overlap", "accepted_item_gone"]),
+            ("one via more", lambda r: r["violations"][2].update(description=r["violations"][2]["description"]
+                                                                 .replace("actual 2", "actual 3")),
+             ["too_many_vias", "accepted_item_gone"]),
+            ("the same rule on another net", lambda r: r["violations"].append(dict(
+                r["violations"][2], items=[c4f_item("Track [/TX] on F.Cu", 0, 0)])), ["too_many_vias"]),
+            ("a new item of an accepted type", lambda r: r["violations"].append(
+                {"type": "text_thickness", "description": "", "items": [c4f_item("PCB text 'X' on F.Silkscreen", 1, 1)]}),
+             ["text_thickness"]),
+            ("an accepted item gone", lambda r: r["violations"].pop(0), ["accepted_item_gone"]),
+            ("the expected note gone", lambda r: r.update(schematic_parity=[]), ["expected_note_gone"]))
+        for what, change, want in cases:
+            got = plant(change)
+            expect(f, sorted(got) == sorted(want), "%s: problems %r, expected %r" % (what, got, want))
+        # the line printed for a new item accepts that item when it is added with a decision
+        new = {"type": "text_thickness", "description": "", "items": [c4f_item("PCB text 'X' on F.Silkscreen", 1, 1)]}
+        lines = fab.accept_lines([new])
+        expect(f, lines == ["text_thickness,PCB text 'X' on F.Silkscreen,1 1,,,,DC-nnn"], "accept line %r" % lines)
+        fwrite(os.path.join(tmp, "drc-accepted.csv"), accepted + lines[0].replace("DC-nnn", "DC-001") + "\n")
+        rows2, _ = ctx.h.drc_accepted(tmp)
+        r = c4f_report()
+        r["violations"].append(new)
+        expect(f, fab.drc_review(r, C4F_NOTE, rows2)["problems"] == [], "the printed accept line did not accept its item")
+        fwrite(os.path.join(tmp, "drc-accepted.csv"), accepted.replace(",DC-001\n", ",waived\n", 1))
+        expect(f, any("decision must be one DC- ID" in p for p in ctx.h.drc_accepted(tmp)[1]),
+               "a row with no DC- decision was read without a problem")
+        # the older call keeps its form: (problems, expected notes found)
+        problems, found = fab.drc_problems(c4f_report(), C4F_NOTE)
+        expect(f, len(problems) == 3 and len(found) == 1, "drc_problems with no accepted rows: %r" % (problems,))
+    return f
+
+
+def c4f_old_rule(fp):
+    """The rule of the earlier order script this release replaces: a supplier number and no plated-hole-only
+    pads put a part on the assembler's BOM, whatever its marks."""
+    pn = fp["fields"].get("Supplier PN", "")
+    tht_only = any(p["type"] == "thru_hole" for p in fp["pads"]) and not any(p["type"] == "smd" for p in fp["pads"])
+    return bool(pn) and not tht_only
+
+
+def test_c4f_not_fitted(ctx):
+    """A part not fitted never reaches the assembler or the neutral BOM, whatever its supplier number; a part
+    the netlist marks not fitted is not fitted even when the board misses the mark (a problem); SMD or
+    through-hole is the footprint's attribute, never its pad types."""
+    f = []
+    fab = ctx.module("fab", "fab_under_test")
+    src = {"Manufacturer": "Maker A", "MPN": "RES-10K-0603", "Supplier": "SUPPLIER-A", "Supplier PN": "SA-1001"}
+    edge = fab_fp("J2", "Conn_8", x=120.0, attrs=("through_hole",), fields=dict(src, **{"Supplier PN": "SA-2002"}))
+    bare = fab_fp("U9", "IC", x=125.0, attrs=(), fields=dict(src, **{"Supplier PN": "SA-3003"}))
+    board = fab_board({"R1": {"fields": src}, "R2": {"fields": src}, "R3": {"fields": src}}, extra=[edge, bare])
+    netlist = {"R1": True, "R2": False, "R3": False, "J1": True, "J2": True, "U9": True}
+    old = sorted(fp["ref"] for fp in board["footprints"] if c4f_old_rule(fp))
+    expect(f, {"R2", "R3", "J2", "U9"} <= set(old), "the planted parts are no fault for the old rule: %r" % old)
+    parts, problems, _ = fab.collect_parts(board, [], None, netlist)
+    state = dict((p["ref"], (p["fitted"], p["tech"])) for p in parts)
+    expect(f, state.get("R2") == (False, "SMD") and state.get("R3") == (False, "SMD"),
+           "not-fitted marks: %r" % state)
+    expect(f, state.get("J2") == (True, "THT") and state.get("U9") == (True, "other"),
+           "technology by attribute: %r" % state)
+    expect(f, any("R2: the netlist marks it do-not-populate, the board does not" in p for p in problems),
+           "no problem for the netlist mark the board misses: %r" % problems)
+    texts = fab.neutral_files(board, parts)
+    texts.update(fab.assembler_files(board, parts, "SUPPLIER-A"))
+    asm = [r.split(",")[0] for r in texts["assembler_cpl.csv"].splitlines()[1:]]
+    expect(f, asm == ["R1"], "the assembler places %r; only R1 is a fitted SMD part" % asm)
+    for name in ("bom.csv", "placement.csv", "assembler_bom.csv"):
+        expect(f, not re.search(r"\bR[23]\b", texts[name]), "%s holds a part not fitted:\n%s" % (name, texts[name]))
+    nf = texts["assembler_not_fitted.csv"]
+    expect(f, "J2,Conn_8" in nf and "through-hole" in nf and "U9,IC" in nf and "no smd attribute" in nf,
+           "assembler_not_fitted.csv: %s" % nf)
+    _, problems, _ = fab.collect_parts(fab_board({"R1": {"attrs": {"smd", "dnp"}}}), [], None,
+                                       {"R1": True, "R2": True, "R3": False, "J1": True})
+    expect(f, any("R1: the board marks it do-not-populate, the netlist does not" in p for p in problems),
+           "no problem for a board mark the netlist lacks: %r" % problems)
+    return f
+
+
+def test_c4f_counts(ctx):
+    """--boards and --spares add a Buy column to bom.csv; without them bom.csv keeps its columns."""
+    f = []
+    fab = ctx.module("fab", "fab_under_test")
+    with tempfile.TemporaryDirectory() as tmp:
+        p = os.path.join(tmp, "parts.csv")
+        fwrite(p, ctx.fx.PARTS_CSV)
+        rows = ctx.h.read_table(p)
+    board = fab_board()
+    parts, _, _ = fab.collect_parts(board, rows, None)
+    for boards, spares, want in ((4, "2", "10"), (4, "25%", "10"), (3, "", "6"), (None, "1", "3")):
+        bom = fab.neutral_files(board, parts, boards, spares)["bom.csv"].splitlines()
+        line = next((l for l in bom if l.startswith("R1;R2,2,")), "")
+        expect(f, bom[0].endswith(",Buy") and line.endswith("," + want),
+               "boards %s, spares %r: %r" % (boards, spares, bom))
+    plain = fab.neutral_files(board, parts)["bom.csv"].splitlines()
+    expect(f, not plain[0].endswith(",Buy"), "bom.csv has a Buy column with no count given")
+    for bad in ("x", "2 boards", "-1"):
+        try:
+            fab.spares_of(bad)
+            f.append("--spares %r was accepted" % bad)
+        except ValueError:
+            pass
+    return f
+
+
+C4F_PCB_TEXTS = (
+    ('(property "Reference" "R1" (at 0 0 0) (layer "F.SilkS"))', 0),
+    ('(property "Reference" "R1" (at 0 0 0) (layer "F.Fab"))', 1),
+    ('(property "Reference" "R1" (at 0 0 0) (layer "F.Fab") (hide yes))', 0),
+    ('(property "Reference" "R1" (at 0 0 0) (layer "F.SilkS")) (fp_text user "${REFERENCE}" (at 0 0) (layer "F.Fab"))', 1),
+    ('(property "Reference" "R1" (at 0 0 0) (layer "B.Fab")) (fp_text user "${REFERENCE}" (at 0 0) (layer "B.Fab"))', 2),
+    ('(property "Reference" "R1" (at 0 0 0) (layer "F.SilkS")) (fp_text user "${REFERENCE}" (at 0 0) (layer "F.Fab") '
+     '(effects (font (size 1 1)) (hide yes)))', 0),
+)
+
+
+def test_c4f_folder_drawing_settings(ctx):
+    """The output folder belongs to fab.py: a file it did not make stops the run before anything is done.
+    The drawing needs each designator on its fab layer once. The project and rule files must be what
+    project_settings.py writes from the tables."""
+    f = []
+    fab = ctx.module("fab", "fab_under_test")
+    for body, want in C4F_PCB_TEXTS:
+        got = fab.fab_designators(ctx.h.parse_sexpr("(kicad_pcb (footprint \"x:R\" %s))" % body)).get("R1")
+        expect(f, got == want, "designator on the fab layer counted %r times, expected %d: %s" % (got, want, body))
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "out")
+        os.makedirs(out)
+        for n in ("bom.csv", "fixture_gerbers.zip", "readme.txt", ".DS_Store"):
+            fwrite(os.path.join(out, n), "x\n")
+        own, foreign = fab.own_outputs(out, "fixture")
+        expect(f, own == ["bom.csv", "fixture_gerbers.zip"] and foreign == ["readme.txt"], "own %r, foreign %r" % (own, foreign))
+        fwrite(os.path.join(out, "ORDER_NOTES.md"), "# Order notes\n\n## Files\n\n- `readme.txt`: x\n\n## Board\n\n- `other.txt`\n")
+        own, foreign = fab.own_outputs(out, "fixture")
+        expect(f, "readme.txt" in own and foreign == [], "a file the last notes list is not fab.py's own: %r" % foreign)
+        proj = ctx.fx.make_project(os.path.join(tmp, "p"))
+        board = os.path.join(proj, "hardware", "fixture.kicad_pcb")
+        fwrite(board, "(kicad_pcb)\n")
+        stray = os.path.join(proj, "hardware", "fab", "my_notes.txt")
+        os.makedirs(os.path.dirname(stray))
+        fwrite(stray, "mine\n")
+        res = run([sys.executable, os.path.join(proj, SK, "fab.py"), board], env={"KICAD_CLI": os.path.join(tmp, "none")})
+        expect_run(f, "fab.py with a file it did not make in the order folder", res, 2, "did not make: my_notes.txt",
+                   "Nothing done")
+        expect(f, os.listdir(os.path.dirname(stray)) == ["my_notes.txt"], "the order folder was changed")
+        # project and rule files against the tables
+        pro = os.path.join(proj, "hardware", "fixture.kicad_pro")
+        res = run([sys.executable, os.path.join(ctx.scripts, "project_settings.py"), pro])
+        expect(f, res[0] == 0, "project_settings.py failed: %s" % res[1])
+        design = os.path.join(proj, "design")
+        problems, note = fab.settings_check(board, design)
+        expect(f, problems == [] and note.endswith("same"), "settings from the tables: %r, %r" % (problems, note))
+        dru = os.path.splitext(pro)[0] + ".kicad_dru"
+        fwrite(dru, fread(dru).replace("(min 0.127mm)", "(min 0.1mm)", 1))
+        problems, _ = fab.settings_check(board, design)
+        expect(f, len(problems) == 1 and "fixture.kicad_dru differs" in problems[0]
+               and "In table terms, 1 difference: rule fab: " in problems[0] and "fab-capabilities.csv " in problems[0]
+               and "`project_settings.py hardware/fixture.kicad_pro --compare`" in problems[0],
+               "a loosened rule file, not in table terms or with no pointer to --compare: %r" % problems)
+        fwrite(os.path.join(design, "ownership.csv"), "path,owner,writer,hash,commit\nhardware/fixture.kicad_pro,hand,,,\n")
+        problems, note = fab.settings_check(board, design)
+        expect(f, problems == [] and "hand-owned" in note, "a hand-owned project file: %r, %r" % (problems, note))
+    return f
+
+
+def c4f_project(ctx, dest, fault=""):
+    """The fixture project with a ${REFERENCE} text on each footprint's fab layer, built by build.py."""
+    proj = ctx.fx.make_project(dest, fault)
+    parts_py = os.path.join(proj, "scripts", "fixture_parts.py")
+    text = fread(parts_py)
+    if "${REFERENCE}" in text:
+        return proj                     # the fixture footprints carry it already (fixtures.FAB_REF)
+    if text.count(C4F_REF_OLD) != 2:
+        raise Skip("the fixture footprints changed: cannot add the fab-layer designator")
+    fwrite(parts_py, text.replace(C4F_REF_OLD, C4F_REF_NEW))
+    return proj
+
+
+C4F_STACK = ('(stackup (layer "F.Cu" (type "copper") (thickness 0.035)) '
+             '(layer "dielectric 1" (type "core") (thickness 1.53) (material "FR4") (epsilon_r 4.5) (loss_tangent 0.02)) '
+             '(layer "B.Cu" (type "copper") (thickness 0.035))) ')
+
+
+def c4f_put_stack(ctx, proj):
+    """Give the built fixture board the two-layer stack-up of the test's design/stackup.csv, and record the new
+    bytes as the generator's (as a generator that writes the stack-up would). The board changed, so the board
+    checkpoint is recorded again for it (the user agrees it again)."""
+    pcb = os.path.join(proj, "hardware", "fixture.kicad_pcb")
+    old = ctx.h.sha256_file(pcb)
+    fwrite(pcb, fread(pcb).replace("(setup ", "(setup " + C4F_STACK, 1))
+    own = os.path.join(proj, "design", "ownership.csv")
+    fwrite(own, fread(own).replace(old, ctx.h.sha256_file(pcb)))
+    checkpoint_board(ctx, proj, pcb)
+
+
+def test_c4f_kicad_outputs(ctx):
+    """With KiCad: the order notes and assembly drawing on the built fixture, impedance figures from the
+    tables, a moved designator, and a seeded violation accepted by its printed line and then moved."""
+    ctx.need_cli()
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = c4f_project(ctx, os.path.join(tmp, "clean"))
+        if not expect_run(f, "build.py before the board checkpoint", build_run(proj), 0, "fab skipped: "):
+            return f
+        checkpoint_board(ctx, proj, os.path.join(proj, "hardware", "fixture.kicad_pcb"))
+        res = build_run(proj, "fab")
+        if not expect_run(f, "build.py with the designators on the fab layer", res, 0, "Consistency (FB-01): pass",
+                          "note: project and rule files compared with the tables: same"):
+            return f
+        out = os.path.join(proj, "hardware", "fab")
+        notes = fread(os.path.join(out, "ORDER_NOTES.md"))
+        for line in ("- Size 30.00 x 20.00 mm (the outline's extent).", "- 2 copper layers (F.Cu, B.Cu).",
+                     "- Smallest plated hole: 0.300 mm drill with a 0.600 mm pad or via, 1 hole (via).",
+                     "  - R3 10k: not fitted (parts.csv)", "- `fixture_assembly.pdf`: assembly drawing",
+                     "- `assembler_cpl.csv`: ", "## Not verified", "no board maker's export guide is on file"):
+            expect(f, line in notes, "ORDER_NOTES.md lacks %r" % line)
+        pdf = fread(os.path.join(out, "fixture_assembly.pdf"), "rb")
+        expect(f, pdf.startswith(b"%PDF") and b"/CreationDate (D:2026:01:02:00:00:00)" in pdf,
+               "the assembly drawing is not a PDF dated 2026-01-02")
+        # impedance figures: the Signal class (/A, /B) as a pair 1.35 mm apart, and a line it does not match
+        design = os.path.join(proj, "design")
+        fwrite(os.path.join(design, "stackup.csv"), "layer,kind,thickness_mm,material,dk,source\n"
+               ",board,1.6,STD-2L,,datasheets/maker_stackup_std_2026-01-02.txt\nF.Cu,copper,0.035,,,x\n"
+               "dielectric 1,core,1.53,FR4,4.5,x\nB.Cu,copper,0.035,,,x\n")
+        fwrite(os.path.join(design, "impedance.csv"), "class,mode,target_ohm,layer,ref_layers,width_mm,gap_mm,spacing_mm,source\n"
+               "Signal,differential,100,F.Cu,B.Cu,0.25,,1.35,calc.txt\nSignal,differential,90,F.Cu,B.Cu,0.25,,0.2,calc2.txt\n")
+        fab = [sys.executable, os.path.join(ctx.scripts, "fab.py"), os.path.join(proj, "hardware", "fixture.kicad_pcb"),
+               out, "--date", "2026-01-02"]
+        # the stack-up record in force is checked against the board before any order file
+        expect_run(f, "fab.py with a stack-up record the board does not hold", run(fab), 1,
+                   "stack-up differs from design/stackup.csv", "the board file has no stack-up",
+                   "source datasheets/maker_stackup_std_2026-01-02.txt is not in the project", "Nothing written")
+        # stack-up drift is never waived, even under a recorded decision
+        notes_before = fread(os.path.join(out, "ORDER_NOTES.md"))
+        expect_run(f, "fab.py --waive with a stack-up record the board does not hold", run(fab + ["--waive", "DC-001"]),
+                   1, "stack-up differs from design/stackup.csv", "never overridden", "Nothing written")
+        expect(f, fread(os.path.join(out, "ORDER_NOTES.md")) == notes_before, "order files written under a waiver of "
+                                                                              "stack-up drift")
+        os.makedirs(os.path.join(proj, "datasheets"), exist_ok=True)
+        fwrite(os.path.join(proj, "datasheets", "maker_stackup_std_2026-01-02.txt"), "the board maker's stack-up\n")
+        c4f_put_stack(ctx, proj)
+        res = run(fab)
+        expect_run(f, "fab.py with the stack-up and impedance tables", res, 0, "Earlier outputs replaced: 10 files",
+                   "2 controlled lines")
+        notes = fread(os.path.join(out, "ORDER_NOTES.md"))
+        for line in ("- Thickness: order 1.6 mm. Stack-up STD-2L (record: datasheets/maker_stackup_std_2026-01-02.txt).",
+                     "As built (nets /A, /B): track 0.2500 mm", "pair spacing 1.350 to ",
+                     "  Matches the specification within 0.005 mm.",
+                     "  Does not match the specification within 0.005 mm: spacing 1.350 to",
+                     "- Impedance control on Signal (100 ohm differential), with the figures above; nothing else."):
+            expect(f, line in notes, "ORDER_NOTES.md lacks %r" % line)
+        expect(f, sorted(os.listdir(out)) == sorted(["ORDER_NOTES.md", "bom.csv", "fixture_assembly.pdf",
+                                                     "fixture_gerbers.zip", "not_fitted.csv", "placement.csv"]),
+               "the earlier assembler and hand files were not removed: %r" % sorted(os.listdir(out)))
+        # a designator moved off the fab layer, then drawn twice
+        pcb = os.path.join(proj, "hardware", "fixture.kicad_pcb")
+        text = fread(pcb)
+        ref_text = '(fp_text user "${REFERENCE}" (at 0 0 0) (layer "F.Fab")'
+        expect(f, text.count(ref_text) == 4, "the built board has %d fab designators, not 4" % text.count(ref_text))
+        fwrite(pcb, text.replace(ref_text, ref_text.replace("F.Fab", "F.SilkS"), 1))
+        expect_run(f, "fab.py with a designator off the fab layer", run(fab), 1, "designators not on their fab layer: ",
+                   "Nothing written")
+        # that edit is a hand edit of a script-owned board with no read-back: never waived, nor is the drawing
+        expect_run(f, "fab.py --waive on a hand edit with no read-back", run(fab + ["--waive", "DC-001"]), 1,
+                   "edited by hand since the generator wrote it", "the board changed since the board checkpoint",
+                   "never overridden", "Nothing written")
+        fwrite(pcb, text.replace('(property "Reference" "R1" (at 0 -1.4 0) (layer "F.SilkS")',
+                                 '(property "Reference" "R1" (at 0 -1.4 0) (layer "F.Fab")', 1))
+        expect_run(f, "fab.py with a designator drawn twice", run(fab), 1,
+                   "designators drawn more than once on the fab layer: R1")
+        fwrite(pcb, text)
+        # a seeded violation, accepted one by one by the line fab.py prints, then moved
+        fproj = c4f_project(ctx, os.path.join(tmp, "fault"), fault="thin_track")
+        expect_run(f, "build.py before the board checkpoint", build_run(fproj), 0, "fab skipped: ")
+        checkpoint_board(ctx, fproj, os.path.join(fproj, "hardware", "fixture.kicad_pcb"))
+        res = build_run(fproj)
+        expect_run(f, "build.py with a seeded thin track", res, 1, "track_width", "add its line to design/drc-accepted.csv")
+        line = next((l.strip() for l in res[1].splitlines() if l.strip().startswith("track_width,")), "")
+        expect(f, line.endswith(",DC-nnn"), "no accept line for the thin track: %r" % line)
+        acc = os.path.join(fproj, "design", "drc-accepted.csv")
+        fwrite(acc, ",".join(ctx.h.TABLES["drc-accepted.csv"]) + "\n" + line.replace("DC-nnn", "DC-001") + "\n")
+        res = build_run(fproj, "fab")
+        expect_run(f, "fab with the thin track accepted by its key", res, 0, "1 violations accepted",
+                   "accepted (DC-001): track_width", "Consistency (FB-01): pass")
+        m = re.search(r",(\d+(?:\.\d+)?) (\d+(?:\.\d+)?),", line)
+        if expect(f, m, "no position in the accept line %r" % line):
+            moved = line.replace(m.group(0), ",%g %s," % (float(m.group(1)) + 1, m.group(2)))
+            fwrite(acc, ",".join(ctx.h.TABLES["drc-accepted.csv"]) + "\n" + moved.replace("DC-nnn", "DC-001") + "\n")
+            expect_run(f, "fab with the accepted item 1 mm off", build_run(fproj, "fab"), 1, "accepted_item_gone",
+                       "Nothing written")
+    return f
+
+
+def test_c4f_hand_edit(ctx):
+    """fab.py refuses order files from a board edited by hand since the generator wrote it: a script-owned row
+    whose hash is not the board file's is a problem; the same hash, a hand-owned row, or no row is none."""
+    f = []
+    fab = ctx.module("fab", "fab_under_test")
+    with tempfile.TemporaryDirectory() as tmp:
+        design, hw = os.path.join(tmp, "design"), os.path.join(tmp, "hardware")
+        os.makedirs(design)
+        os.makedirs(hw)
+        board = os.path.join(hw, "fixture.kicad_pcb")
+        fwrite(board, "(kicad_pcb (version 20260206))\n")
+        digest = ctx.h.sha256_file(board)
+        own = os.path.join(design, "ownership.csv")
+        head = ",".join(ctx.h.TABLES["ownership.csv"]) + "\n"
+        expect(f, fab.ownership_problems(board, design) == [], "a board with no ownership record was refused")
+        fwrite(own, head + "hardware/fixture.kicad_pcb,script,gen_pcb.py,%s,\n" % digest)
+        expect(f, fab.ownership_problems(board, design) == [], "a board as the generator wrote it was refused")
+        fwrite(board, "(kicad_pcb (version 20260206) (edited))\n")
+        got = fab.ownership_problems(board, design)
+        expect(f, len(got) == 1 and "edited by hand since the generator wrote it" in got[0]
+               and "pcblib.py readback" in got[0], "a hand-edited script-owned board: %r" % got)
+        fwrite(own, head + "hardware/fixture.kicad_pcb,hand,,%s,\n" % digest)
+        expect(f, fab.ownership_problems(board, design) == [], "a board hand-owned from the start was refused")
+        # a hand edit kept by hand (build.py --keep-hand keeps the writer): no read-back carried it in
+        fwrite(own, head + "hardware/fixture.kicad_pcb,hand,gen_pcb.py (board),,\n")
+        got = fab.ownership_problems(board, design)
+        expect(f, len(got) == 1 and "gen_pcb.py (board) wrote it before" in got[0] and "Never overridden" in got[0]
+               and "--waive" not in got[0], "a generated board kept by hand with no read-back: %r" % got)
+    return f
+
+
+def test_c4f_gates(ctx):
+    """fab.py's gates before any order file: the board checkpoint for this board on the 'Checkpoints:' line of
+    status.md ("board checkpoint board:<hash>", the hash the board's meaning hash; the template line records
+    nothing; no item, no hash and another hash each said as such, with the board's current hash; the last item is
+    in force), and the stack-up record in force against the board."""
+    f = []
+    fab = ctx.module("fab", "fab_under_test")
+    bc = ctx.module("board_check", "board_check_gates")
+    with tempfile.TemporaryDirectory() as tmp:
+        design, hw = os.path.join(tmp, "design"), os.path.join(tmp, "hardware")
+        os.makedirs(design)
+        os.makedirs(hw)
+        status = os.path.join(design, "status.md")
+        board = os.path.join(hw, "fixture.kicad_pcb")
+        fwrite(board, c4b_board([c4b_seg(5, 5, 15, 5, "/A")], stack=False))
+        full = bc.meaning_hash(board)
+        now = full[:16]
+        none, nohash, other = "board checkpoint is not recorded", "recorded with no board hash", "board changed since"
+        for line, want, rec in (
+                ("", none, None),
+                ("Checkpoints: requirements read; schematic checkpoint; 3D sign-off\n", none, None),
+                ("Checkpoints: <requirements read; board checkpoint board:%s>\n" % now, none, None),
+                ("Checkpoints: requirements read; board checkpoint 2026-01-02 (DC-001)\n", nohash, None),
+                ("Checkpoints: schematic checkpoint; Board checkpoint\n", nohash, None),
+                ("Checkpoints: board checkpoint board:%s\n" % now[:8], nohash, None),
+                ("Checkpoints: board checkpoint board:0123456789abcdef 2026-01-02 DC-001\n", other, "0123456789abcdef"),
+                ("Checkpoints: board checkpoint board:%s 2026-01-02 DC-001; board checkpoint board:0123456789abcdef "
+                 "2026-01-03 DC-002\n" % now, other, "0123456789abcdef"),
+                ("Checkpoints: requirements read; board checkpoint board:%s 2026-01-02 DC-001\n" % now, None, now),
+                ("Checkpoints: Board checkpoint board:%s\n" % full.upper(), None, full),
+                ("Checkpoints: board checkpoint board:0123456789abcdef 2026-01-01; board checkpoint board:%s "
+                 "2026-01-02 DC-002\n" % now, None, now)):
+            fwrite(status, "Designs: x\n" + line)
+            expect(f, ctx.h.board_checkpoint_hash(design) == rec,
+                   "checkpoint line %r: recorded hash %r" % (line, ctx.h.board_checkpoint_hash(design)))
+            got = fab.checkpoint_problems(board, design)
+            if want is None:
+                expect(f, got == [], "checkpoint line %r, the board's own hash: %r" % (line, got))
+                continue
+            expect(f, len(got) == 1 and want in got[0] and "board:%s" % now in got[0]
+                   and "board_check.py compare --hash BOARD" in got[0] and "--waive DC-nnn" in got[0],
+                   "checkpoint line %r: %r" % (line, got))
+            # refused, and passed only under the user's decision
+            expect(f, not fab.verdict(got, [], [], [], [])[0], "checkpoint line %r: order files with no waiver" % line)
+            expect(f, not fab.verdict(got, [], [], [], [], ["DC-001"])[0],
+                   "checkpoint line %r: passed by --out-of-sync" % line)
+            go, said = fab.verdict(got, [], [], [], ["DC-001"])
+            expect(f, go and "WAIVED by DC-001" in said[0], "checkpoint line %r, waived: %r" % (line, said))
+        # build.py's test is the same one
+        fwrite(status, "Checkpoints: board checkpoint board:0123456789abcdef\n")
+        expect(f, bc.board_checkpoint_problem(board, design)[0] == "other board", "build.py's test differs")
+        fwrite(status, "Checkpoints: board checkpoint board:%s\n" % now)
+        expect(f, bc.board_checkpoint_problem(board, design) is None, "build.py's test refuses the board's own hash")
+        fwrite(board, c4b_board([], stack=False))
+        expect(f, fab.stackup_problems(board, design) == [], "a stack-up check with no design/stackup.csv")
+        os.makedirs(os.path.join(tmp, "datasheets"))
+        fwrite(os.path.join(tmp, "datasheets", "stackup_2026-01-02.txt"), "record\n")
+        fwrite(os.path.join(design, "stackup.csv"), C4B_STACKUP_CSV)
+        got = fab.stackup_problems(board, design)
+        expect(f, len(got) == 1 and "the board file has no stack-up" in got[0], "a board with no stack-up: %r" % got)
+        fwrite(board, c4b_board([]))
+        expect(f, fab.stackup_problems(board, design) == [], "the board as recorded: %r" % fab.stackup_problems(board, design))
+        fwrite(board, c4b_board([], thickness=1.2))
+        got = fab.stackup_problems(board, design)
+        expect(f, got and "board thickness 1.2 mm in the board file, the record says 1.6 mm" in got[0],
+               "a board of another thickness: %r" % got)
+    return f
+
+
+def test_c4f_waivers(ctx):
+    """fab.py's three classes (verdict): NEVER OVERRIDDEN (stack-up drift, a hand edit with no read-back, a
+    track with no net, ERC, DRC items) passes under no flag; OUT OF SYNC WITH THE SCHEMATIC passes only under
+    --out-of-sync, never --waive, and then carries the banner; WAIVABLE (the board checkpoint, the assembly
+    drawing's designators) passes only under --waive. A class passed beside one that is not still stops."""
+    f = []
+    fab = ctx.module("fab", "fab_under_test")
+    with tempfile.TemporaryDirectory() as tmp:
+        design, hw = os.path.join(tmp, "design"), os.path.join(tmp, "hardware")
+        os.makedirs(design)
+        os.makedirs(hw)
+        os.makedirs(os.path.join(tmp, "datasheets"))
+        fwrite(os.path.join(tmp, "datasheets", "stackup_2026-01-02.txt"), "record\n")
+        fwrite(os.path.join(design, "stackup.csv"), C4B_STACKUP_CSV)
+        board = os.path.join(hw, "fixture.kicad_pcb")
+        fwrite(board, c4b_board([], thickness=1.2))
+        drift = fab.stackup_problems(board, design)
+        fwrite(os.path.join(design, "ownership.csv"), ",".join(ctx.h.TABLES["ownership.csv"]) + "\n"
+               "hardware/fixture.kicad_pcb,hand,gen_pcb.py (board),,\n")
+        hand = fab.ownership_problems(board, design)
+    if not expect(f, len(drift) == 1 and len(hand) == 1, "planted faults not found: %r %r" % (drift, hand)):
+        return f
+    never = {"stack-up drift": drift, "a hand edit with no read-back": hand,
+             "a track with no net": ["copper with no net: track at 5 5 on F.Cu with no net"],
+             "an ERC item": ["ERC new: error pin_not_connected: Pin not connected (Symbol U1 Pin 3)"]}
+    sync = ["net /X is on the board (1 track) and not in the schematic's netlist"]
+    waivable = {"the board checkpoint": ["the board checkpoint is not recorded: ..."],
+                "the designators": ["assembly drawing: designators not on their fab layer: R1"]}
+    flags = {"no flag": ([], []), "--waive": (["DC-001"], []), "--out-of-sync": ([], ["DC-002"]),
+             "both": (["DC-001"], ["DC-002"])}
+    for what, items in never.items():
+        for flag, (w, o) in flags.items():
+            go, said = fab.verdict([], [], items, [], w, o)
+            expect(f, not go and any("never overridden" in x and "fix the cause" in x for x in said),
+                   "%s with %s: %r %r" % (what, flag, go, said))
+    for flag, (w, o) in flags.items():
+        go, said = fab.verdict([], [], [], ["DRC track_width"], w, o)
+        expect(f, not go and "neither --waive nor --out-of-sync passes a DRC item" in said[0],
+               "a DRC item with %s: %r" % (flag, said))
+        go, said = fab.verdict([], sync, [], [], w, o)
+        banner = "\n".join(said)
+        expect(f, go == bool(o) and "OUT OF SYNC WITH THE SCHEMATIC" in banner and sync[0] in banner
+               and ("OVERRIDDEN BY THE USER'S DECISION DC-002" in banner if o else "NOTHING WRITTEN" in banner),
+               "out of sync with %s: %r %r" % (flag, go, said))
+        for what, items in waivable.items():
+            go, said = fab.verdict(items, [], [], [], w, o)
+            expect(f, go == bool(w) and (not w or "WAIVED by DC-001" in "\n".join(said)),
+                   "%s with %s: %r %r" % (what, flag, go, said))
+    # one class passed beside another that is not: still stopped
+    expect(f, not fab.verdict(waivable["the designators"], sync, [], [], ["DC-001"], [])[0],
+           "--waive passed a board out of sync with the schematic")
+    expect(f, not fab.verdict(waivable["the designators"], sync, [], [], [], ["DC-002"])[0],
+           "--out-of-sync passed the designators")
+    expect(f, not fab.verdict([], sync, drift, [], ["DC-001"], ["DC-002"])[0], "both flags passed stack-up drift")
+    expect(f, fab.verdict(waivable["the board checkpoint"], sync, [], [], ["DC-001"], ["DC-002"])[0],
+           "both flags did not pass the checkpoint and the out-of-sync class together")
+    expect(f, fab.verdict([], [], [], [], ["DC-001"]) == (True, ["note: nothing to waive; DC-001 not used"]),
+           "a waiver with nothing to waive")
+    expect(f, fab.verdict([], [], [], [], []) == (True, []), "no problem and no waiver")
+    # the banner: capitals, framed, every difference listed
+    lines = fab.sync_banner(sync + ["R1: the board's value is '10k', the schematic's '22k'"], ["DC-002"])
+    expect(f, lines[0] == lines[-1] == "#" * 78 and all(l.startswith("##") for l in lines[1:-1])
+           and "R1: the board's value is '10k', the schematic's '22k'" in "\n".join(lines)
+           and "THE BOARD AND THE SCHEMATIC DO NOT AGREE: 2 DIFFERENCES." in "\n".join(lines), "banner: %r" % lines)
+    return f
+
+
+def test_c4f_meaning_hash(ctx):
+    """The board's meaning hash (board_check.py compare --hash BOARD): a re-pour, the fill state, new UUIDs, the
+    items in another order and the generator name leave it as it was; a moved track, a moved part and another
+    width change it."""
+    f = []
+    bc = ctx.module("board_check", "board_check_hash_test")
+    zone = [(0, 0), (40, 0), (40, 30), (0, 30)]
+    fp = c4b_fp("R1", 10, 10, [("1", -0.8, 0, 0.9, 0.95, "/A"), ("2", 0.8, 0, 0.9, 0.95, "GND")])
+    items = [fp, c4b_seg(10.8, 10, 20, 10, "GND"), c4b_seg(9.2, 10, 5, 10, "/A"), c4b_via(20, 10, "GND"),
+             c4b_zone("gnd", "GND", "B.Cu", zone)]
+    base = c4b_board(items)
+    with tempfile.TemporaryDirectory() as tmp:
+        def h(text):
+            path = os.path.join(tmp, "b.kicad_pcb")
+            fwrite(path, text)
+            return bc.meaning_hash(path)
+        first = h(base)
+        poured = c4b_board(items[:-1] + [c4b_zone("gnd", "GND", "B.Cu", zone, fills=[[(0.5, 0.5), (39.5, 0.5), (39.5, 29.5)]])])
+        expect(f, "filled_polygon" in poured and "(fill yes" in poured, "the re-poured board has no fill")
+        renamed = re.sub(r'\(uuid "([0-9a-f]{8})', lambda m: '(uuid "%08x' % (int(m.group(1), 16) ^ 0x5a5a5a5a), base)
+        expect(f, renamed != base, "no UUID changed")
+        for what, text, same_hash in (
+                ("the board again", base, True),
+                ("a re-pour (filled polygons and the fill state)", poured, True),
+                ("new UUIDs", renamed, True),
+                ("the items in another order", c4b_board(list(reversed(items))), True),
+                ("another generator version", base.replace('(generator_version "10.0")', '(generator_version "10.9")'), True),
+                ("a track moved by 0.1 mm", base.replace("(start 9.2 10) (end 5 10)", "(start 9.2 10) (end 5 10.1)"), False),
+                ("a part moved by 0.1 mm", base.replace("(at 10 10)", "(at 10.1 10)", 1), False),
+                ("a track 0.05 mm wider", c4b_board([fp, c4b_seg(10.8, 10, 20, 10, "GND", w=0.3)] + items[2:]), False)):
+            got = h(text)
+            expect(f, (got == first) == same_hash and len(got) == 64,
+                   "%s: hash %s, first %s (should be %s)" % (what, got[:16], first[:16], "equal" if same_hash else "other"))
+        path = os.path.join(tmp, "b.kicad_pcb")
+        fwrite(path, base)
+        expect_run(f, "board_check.py compare --hash", run([sys.executable, os.path.join(ctx.scripts, "board_check.py"),
+                                                             "compare", "--hash", path]), 0,
+                   "board:%s\n" % first[:16], first, "board checkpoint board:%s" % first[:16])
+        expect_run(f, "compare --hash with two boards", run([sys.executable, os.path.join(ctx.scripts, "board_check.py"),
+                                                              "compare", "--hash", path, path]), 2, "needs one board file")
+    return f
+
+
+C4F_NETLIST = """(export (version "E")
+  (components
+    (comp (ref "R1") (value "10k") (footprint "Resistor_SMD:R_0603_1608Metric"))
+    (comp (ref "R2") (value "10k") (footprint "Resistor_SMD:R_0603_1608Metric")))
+  (nets
+    (net (code "1") (name "/A") (node (ref "R1") (pin "1")) (node (ref "R2") (pin "1")))
+    (net (code "2") (name "GND") (node (ref "R1") (pin "2")) (node (ref "R2") (pin "2")))))
+"""
+
+
+def test_c4f_sync_units(ctx):
+    """Without KiCad: board_check's net agreement (a track, arc or via with no net; a track, via or copper zone
+    on a net the netlist lacks; a rule area left out), its compare --netlist command, fab.py's ERC review
+    against the expected items (new and gone), and the stale-netlist comparison."""
+    f = []
+    fab = ctx.module("fab", "fab_under_test")
+    bc = ctx.module("board_check", "board_check_sync")
+    arc = ('  (arc (start 20 20) (mid 21 21) (end 22 20) (width 0.25) (layer "B.Cu") (net "") (uuid "%s"))\n'
+           % c4b_uid("arc"))
+    keep = "    (keepout (tracks not_allowed) (vias not_allowed) (copperpour not_allowed))\n"
+    square = [(1, 1), (5, 1), (5, 5), (1, 5)]
+    items = [c4b_seg(5, 5, 9, 5, "/A"), c4b_seg(10, 10, 12, 10, ""), c4b_via(15, 15, ""), arc,
+             c4b_seg(1, 25, 4, 25, "/GHOST"), c4b_via(6, 25, "/GHOST"), c4b_zone("gnd", "GND", "B.Cu", square),
+             c4b_zone("ghost", "/OLD", "F.Cu", square), c4b_zone("rule", "/RULE", "F.Cu", square, keepout=keep)]
+    with tempfile.TemporaryDirectory() as tmp:
+        board = os.path.join(tmp, "b.kicad_pcb")
+        fwrite(board, c4b_board(items))
+        netless, unknown = bc.net_agreement(ctx.h.read_sexpr(board), {"/A", "GND"})
+        expect(f, sorted(x.split(" at ")[0] for x in netless) == ["arc", "track", "via"],
+               "tracks, arcs and vias with no net: %r" % netless)
+        expect(f, unknown == ["net /GHOST is on the board (1 track, 1 via) and not in the schematic's netlist",
+                              "net /OLD is on the board (zone 'ghost') and not in the schematic's netlist"],
+               "nets the netlist lacks (the rule area left out): %r" % unknown)
+        netless2, unknown2 = bc.net_agreement(ctx.h.read_sexpr(board), None)
+        expect(f, len(netless2) == 3 and unknown2 == [], "with no netlist: %r %r" % (netless2, unknown2))
+        net = os.path.join(tmp, "b.net")
+        fwrite(net, C4F_NETLIST)
+        script = os.path.join(ctx.scripts, "board_check.py")
+        expect_run(f, "board_check.py compare --netlist", run([sys.executable, script, "compare", "--netlist", net, board]),
+                   1, "NO NET: track at 10 10 on F.Cu with no net", "NOT IN THE SCHEMATIC: net /GHOST",
+                   "tracks, arcs and vias with no net: 3; board nets not in the netlist: 2")
+        fwrite(board, c4b_board(items[:1] + items[6:7]))
+        expect_run(f, "board_check.py compare --netlist, in agreement",
+                   run([sys.executable, script, "compare", "--netlist", net, board]), 0,
+                   "tracks, arcs and vias with no net: 0; board nets not in the netlist: 0")
+        # the stale netlist beside the board against a fresh export
+        fresh = ctx.h.read_netlist(net)
+        fwrite(net, C4F_NETLIST.replace('(name "/A")', '(name "/A_OLD")').replace(
+            '(comp (ref "R2") (value "10k")', '(comp (ref "R2") (value "22k")'))
+        diff = fab.netlist_differences(ctx.h.read_netlist(net), fresh)
+        expect(f, diff == ["part R2: 22k Resistor_SMD:R_0603_1608Metric, now 10k Resistor_SMD:R_0603_1608Metric",
+                           "net /A only in the fresh one", "net /A_OLD only in the older one"],
+               "stale netlist differences: %r" % diff)
+        expect(f, fab.netlist_differences(fresh, fresh) == [], "a netlist differs from itself")
+    # ERC against the expected items: matched as build.py matches them; new and gone are problems
+    expected = [("Pin not connected", "Symbol U1 Pin 3", "DC-001"), ("Pin not connected", "Symbol U9 Pin 1", "DC-001")]
+    report = {"sheets": [{"violations": [t2_violation("Pin not connected", "Symbol U1 Pin 3 [Input, Line]"),
+                                          t2_violation("Input Power pin not driven", "Symbol #PWR104 Pin 1")]}]}
+    got, line = fab.erc_problems(report, expected)
+    expect(f, len(got) == 2 and got[0].startswith("ERC new: error fixture: Input Power pin not driven")
+           and 'ERC expected item no longer found: "Pin not connected" on Symbol U9 Pin 1, DC-001' in got[1]
+           and line == "ERC: 2 violations, 1 of them expected (design/status.md), 1 new; 1 expected items gone",
+           "ERC review: %r %r" % (got, line))
+    got, _ = fab.erc_problems({"sheets": [{"violations": [t2_violation("Pin not connected", "Symbol U1 Pin 3 [Input]")]}]},
+                              expected[:1])
+    expect(f, got == [], "an ERC report that matches the expected items: %r" % got)
+    return f
+
+
+def c4f_edit_board(ctx, proj, edit):
+    """Edit the built fixture board as a generator would (the ownership record follows the new bytes) and
+    record the board checkpoint for the edited board, so only the planted difference is left."""
+    pcb = os.path.join(proj, "hardware", "fixture.kicad_pcb")
+    old = ctx.h.sha256_file(pcb)
+    fwrite(pcb, edit(fread(pcb)))
+    own = os.path.join(proj, "design", "ownership.csv")
+    fwrite(own, fread(own).replace(old, ctx.h.sha256_file(pcb)))
+    checkpoint_board(ctx, proj, pcb)
+
+
+def test_c4f_kicad_sync(ctx):
+    """With KiCad: fab.py runs ERC on the schematic and exports a fresh netlist (a stale .net beside the board
+    gives a note and is not used); a value changed on the board is OUT OF SYNC WITH THE SCHEMATIC: a banner, not
+    passed by --waive, passed by --out-of-sync with the banner at the top of ORDER_NOTES.md; a netless track
+    and a zone on a net the schematic lacks; an expected ERC item gone; no schematic beside the board."""
+    ctx.need_cli()
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = c4f_project(ctx, os.path.join(tmp, "sync"))
+        if not expect_run(f, "build.py before the board checkpoint", build_run(proj), 0, "fab skipped: "):
+            return f
+        pcb = os.path.join(proj, "hardware", "fixture.kicad_pcb")
+        checkpoint_board(ctx, proj, pcb)
+        out = os.path.join(proj, "hardware", "fab")
+        fab = [sys.executable, os.path.join(proj, SK, "fab.py"), pcb, out, "--date", "2026-01-02"]
+        # a stale netlist beside the board: R1 marked do-not-populate and a net renamed there only
+        net = os.path.join(proj, "hardware", "fixture.net")
+        text = fread(net)
+        stale, n = re.subn(r'(\(comp\s+\(ref "R1"\))', r'\1 (property (name "dnp"))', text, count=1)
+        if not expect(f, n == 1 and '(name "/A")' in text, "the netlist has no R1 or /A"):
+            return f
+        fwrite(net, stale.replace('(name "/A")', '(name "/A_OLD")', 1))
+        res = run(fab)
+        if not expect_run(f, "fab.py with a stale netlist beside the board", res, 0,
+                   "ERC: 0 violations", "note: fixture.net beside the board is stale",
+                   "net /A_OLD only in the older one", "fab.py used the fresh export", "Consistency (FB-01): pass"):
+            return f
+        expect(f, "the netlist marks it do-not-populate" not in res[1] and "R1," not in fread(os.path.join(out, "not_fitted.csv")),
+               "the stale netlist beside the board was used for the not-fitted marks")
+        fwrite(net, text)
+        # a value changed on the board only: out of sync with the schematic
+        c4f_edit_board(ctx, proj, lambda t: t.replace('(property "Value" "10k"', '(property "Value" "22k"', 1))
+        notes_before = fread(os.path.join(out, "ORDER_NOTES.md"))
+        for flag in ([], ["--waive", "DC-001"]):
+            res = run(fab + flag)
+            expect_run(f, "fab.py out of sync with %s" % (flag or "no flag"), res, 1,
+                       "OUT OF SYNC WITH THE SCHEMATIC", "THE BOARD AND THE SCHEMATIC DO NOT AGREE",
+                       "the board's value is '22k', the schematic's '10k'", "NOTHING WRITTEN",
+                       "--waive DOES NOT PASS THIS")
+        expect(f, fread(os.path.join(out, "ORDER_NOTES.md")) == notes_before, "order files written out of sync")
+        res = run(fab + ["--out-of-sync", "DC-001"])
+        expect_run(f, "fab.py out of sync under --out-of-sync", res, 0, "OVERRIDDEN BY THE USER'S DECISION DC-001",
+                   "Consistency (FB-01): pass")
+        notes = fread(os.path.join(out, "ORDER_NOTES.md"))
+        top = notes.split("# Order notes")[0]
+        expect(f, notes.startswith("```text\n" + "#" * 78) and "OUT OF SYNC WITH THE SCHEMATIC" in top
+               and "OVERRIDDEN BY THE USER'S DECISION DC-001" in top and "the board's value is '22k'" in top,
+               "ORDER_NOTES.md does not start with the banner:\n%s" % notes[:600])
+        expect(f, res[1].count("OVERRIDDEN BY THE USER'S DECISION DC-001") == 2, "the banner is not printed again")
+        expect_run(f, "build.py passes --out-of-sync on to fab.py",
+                   build_run(proj, "fab", "--out-of-sync", "DC-001"), 0, "OVERRIDDEN BY THE USER'S DECISION DC-001")
+        expect_run(f, "an --out-of-sync decision not in the log", run(fab + ["--out-of-sync", "DC-999"]), 2,
+                   "DC-999 is not in design/decisions.md")
+        c4f_edit_board(ctx, proj, lambda t: t.replace('(property "Value" "22k"', '(property "Value" "10k"', 1))
+        # a track with no net, and a zone on a net the schematic does not have
+        ghost = ('  (segment (start 102 102) (end 104 102) (width 0.25) (layer "B.Cu") (net "") (uuid "%s"))\n'
+                 '  (zone (net "/GHOST") (net_name "/GHOST") (layer "B.Cu") (uuid "%s") (name "ghost") (hatch edge 0.5)\n'
+                 '    (connect_pads (clearance 0.2)) (min_thickness 0.2) (filled_areas_thickness no)\n'
+                 '    (fill (thermal_gap 0.3) (thermal_bridge_width 0.3))\n'
+                 '    (polygon (pts (xy 125 115) (xy 129 115) (xy 129 119) (xy 125 119))))\n'
+                 % (c4b_uid("ghost-seg"), c4b_uid("ghost-zone")))
+        c4f_edit_board(ctx, proj, lambda t: t[:t.rindex("  (embedded_fonts")] + ghost + t[t.rindex("  (embedded_fonts"):])
+        for flag in ([], ["--waive", "DC-001", "--out-of-sync", "DC-001"]):
+            res = run(fab + flag)
+            expect_run(f, "fab.py with a netless track and a zone on a net the schematic lacks, %s" % (flag or "no flag"),
+                       res, 1, "copper with no net: track at 102 102 on B.Cu with no net",
+                       "net /GHOST is on the board (zone 'ghost') and not in the schematic's netlist",
+                       "OUT OF SYNC WITH THE SCHEMATIC", "never overridden")
+            listing = res[1].split("  NEVER OVERRIDDEN (")[-1].split("  OUT OF SYNC WITH THE SCHEMATIC (")[0]
+            expect(f, "copper with no net: track at 102 102" in listing and "net /GHOST is on the board" not in listing,
+                   "the netless track is not listed as never overridden, or the ghost net is: %s" % listing[:400])
+        c4f_edit_board(ctx, proj, lambda t: t.replace(ghost, ""))
+        # a board-only footprint joined to a net: out of sync (a part joined to a net comes from the schematic)
+        hole = ('  (footprint "MountingHole:MountingHole_3.2mm_M3_Pad" (layer "F.Cu") (uuid "%s") (at 128 104)\n'
+                '    (property "Reference" "H9" (at 0 0 0) (layer "F.SilkS") (uuid "%s"))\n'
+                '    (property "Value" "MountingHole" (at 0 0 0) (layer "F.Fab") (uuid "%s"))\n'
+                '    (attr exclude_from_pos_files exclude_from_bom board_only)\n'
+                '    (pad "1" thru_hole circle (at 0 0) (size 6 6) (drill 3.2) (layers "*.Cu" "*.Mask") (net "/A")\n'
+                '      (uuid "%s")))\n' % tuple(c4b_uid("hole-%d" % i) for i in range(4)))
+        c4f_edit_board(ctx, proj, lambda t: t[:t.rindex("  (embedded_fonts")] + hole + t[t.rindex("  (embedded_fonts"):])
+        res = run(fab)
+        listing = res[1].split("  OUT OF SYNC WITH THE SCHEMATIC (")[-1].split("  NEVER OVERRIDDEN (")[0]
+        expect_run(f, "fab.py with a board-only hole on a net", res, 1,
+                   "H9 is a board-only footprint joined to /A: a part joined to a net comes from the schematic")
+        expect(f, "H9 is a board-only footprint joined to /A" in listing,
+               "the board-only hole on a net is not listed as out of sync: %s" % listing[:400])
+        c4f_edit_board(ctx, proj, lambda t: t.replace(hole, ""))
+        # an expected ERC item that is gone: never overridden
+        status = os.path.join(proj, "design", "status.md")
+        clean = fread(status)
+        fwrite(status, clean + 'Expected ERC items:\n  - "Pin not connected" on Symbol R9 Pin 1, DC-001\n')
+        res = run(fab + ["--waive", "DC-001", "--out-of-sync", "DC-001"])
+        expect_run(f, "fab.py with an expected ERC item gone", res, 1,
+                   'ERC expected item no longer found: "Pin not connected" on Symbol R9 Pin 1, DC-001', "never overridden")
+        fwrite(status, clean)
+        expect_run(f, "fab.py back in agreement", run(fab), 0, "Consistency (FB-01): pass")
+        # no schematic beside the board: agreement cannot be proved
+        sch = os.path.join(proj, "hardware", "fixture.kicad_sch")
+        shutil.move(sch, sch + ".away")
+        res = run(fab + ["--waive", "DC-001", "--out-of-sync", "DC-001"])
+        expect_run(f, "fab.py with no schematic beside the board", res, 1, "never overridden",
+                   "no schematic fixture.kicad_sch beside the board: ERC cannot run")
+        shutil.move(sch + ".away", sch)
+    return f
+
+
+C4F_CN_HEAD = "id,from,kind,objects,limit,enforced_by,sufficiency,standard_or_own,note\n"
+
+
+def test_c4f_rules_units(ctx):
+    """fab.py's net rules (constraint_problems), without KiCad: every check: row runs through board_check's own
+    runner; a FAIL, a row that cannot run and NO TRACK are each a problem, and a pass is none. A review: row needs
+    a verdict in the latest board review: none recorded, no verdict, and not met with no decision are problems;
+    met, and not met under a decision, are not. All of them are never overridden: neither flag passes them."""
+    f = []
+    fab = ctx.module("fab", "fab_under_test")
+    bc = ctx.module("board_check", "board_check_rules")
+    with tempfile.TemporaryDirectory() as tmp:
+        design, hw = os.path.join(tmp, "design"), os.path.join(tmp, "hardware")
+        os.makedirs(os.path.join(design, "reports"))
+        os.makedirs(hw)
+        board = os.path.join(hw, "fixture.kicad_pcb")
+        fwrite(board, c4b_board([c4b_seg(5, 5, 15, 5, "/A")], stack=False))
+        fwrite(os.path.join(design, "decisions.md"), ctx.fx.DECISIONS_MD)
+        rows = {"fail": "CN-010,user,net_length,net:/A,5,check:net_length CN-010,whole,own figure,x\n",
+                "no track": "CN-011,user,net_length,net:/UNROUTED,20,check:net_length CN-011,whole,own figure,x\n",
+                "cannot run": "CN-012,user,net_length,net:/A,,check:net_length CN-012,whole,own figure,x\n",
+                "pass": "CN-013,user,net_length,net:/A,20,check:net_length CN-013,whole,own figure,x\n",
+                "review": "CN-014,user,clearance,/A,0.2,review:BD-28,whole,own figure,no script fits\n"}
+        cons = os.path.join(design, "constraints.csv")
+        status = os.path.join(design, "status.md")
+        fwrite(status, "Designs: x\n")
+        fwrite(cons, C4F_CN_HEAD + "".join(rows.values()))
+        got, lines = fab.constraint_problems(bc, board, design, None)
+        text = "\n".join(got)
+        for want in ("constraint CN-010 (check:net_length): FAIL", "constraint CN-011 (check:net_length): NO TRACK",
+                     "constraint CN-012 (check:net_length): FAIL: cannot run: ",
+                     "constraint CN-014 (review:BD-28): no board review is recorded"):
+            expect(f, want in text, "net rules at fab lack %r: %r" % (want, got))
+        expect(f, "CN-013" not in text and len(got) == 4, "a passing check: row is a problem, or too many: %r" % got)
+        expect(f, lines[0].startswith("Constraint checks (check: rows of design/constraints.csv, fills as saved in the "
+                                      "file): 4 rows, 1 passed, 2 failed, 1 not measured")
+               and lines[1].endswith("board review none recorded): 1 row, 1 without a verdict that passes"),
+               "summary lines: %r" % lines)
+        # never overridden, under either flag or both; board_check's own --waive is not used here
+        for w, o in (([], []), (["DC-001"], []), ([], ["DC-001"]), (["DC-001"], ["DC-001"])):
+            go, said = fab.verdict([], [], got, [], w, o)
+            expect(f, not go and any("never overridden" in x for x in said), "net rules passed by %r %r" % (w, o))
+        # the review: row against the latest board review
+        fwrite(status, "Designs: x\nReview baselines: board review BR-03-01 at abc1234; board review BR-04-01 at "
+                       "def5678\n")
+        fwrite(cons, C4F_CN_HEAD + rows["pass"] + rows["review"])
+        report = os.path.join(design, "reports", "BR-04-01.md")
+        for section, want in (
+                ("## 6 Constraints\n\n- CN-013: met\n", "no verdict in section 6 of board review BR-04-01"),
+                ("## 5 Other\n\n- CN-014: met\n\n## 6 Constraints\n\n- CN-013: met\n", "no verdict in section 6"),
+                ("## 6 Constraints\n\n- CN-014: not met\n", "board review BR-04-01 says not met"),
+                ("## 6 Constraints\n\n- CN-014: cannot tell\n", "board review BR-04-01 says cannot tell"),
+                ("## 6 Constraints\n\n- CN-014: met\n", None),
+                ("## 6 Constraints\n\n- CN-014: not met, accepted under DC-001\n", None)):
+            fwrite(report, "# Report BR-04-01: board review\n\n" + section)
+            got, lines = fab.constraint_problems(bc, board, design, None)
+            if want is None:
+                expect(f, got == [], "review verdict %r: %r" % (section, got))
+            else:
+                expect(f, len(got) == 1 and "constraint CN-014 (review:BD-28): " in got[0] and want in got[0],
+                       "review verdict %r: %r" % (section, got))
+        os.remove(report)
+        got, _ = fab.constraint_problems(bc, board, design, None)
+        expect(f, len(got) == 1 and "design/reports/BR-04-01.md is missing" in got[0], "a missing review: %r" % got)
+    return f
+
+
+def c4f_compare(ctx, pro):
+    return run([sys.executable, os.path.join(ctx.scripts, "project_settings.py"), pro, "--compare"])
+
+
+def test_c4f_compare(ctx):
+    """project_settings.py --compare reads the .kicad_pro and .kicad_dru on disk back against the tables, in table
+    terms, each difference with the row change that carries it in, and never writes the tables: a class width
+    changed in KiCad, a net added to a class by pattern and by assignment, a board minimum, a rule-file rule with no
+    row, a rule's limit changed. The new kinds min_length, length ("min-max") and skew are written and read back."""
+    f = []
+    ps = ctx.module("project_settings", "project_settings_compare")
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = ctx.fx.make_project(os.path.join(tmp, "p"))
+        design = os.path.join(proj, "design")
+        pro = os.path.join(proj, "hardware", "fixture.kicad_pro")
+        dru = os.path.splitext(pro)[0] + ".kicad_dru"
+        cons = os.path.join(design, "constraints.csv")
+        fwrite(cons, fread(cons) + "CN-020,user,length,/A,20-45,dru:a-length,whole,own figure,x\n"
+               "CN-021,user,min_length,/B,10,dru:b-min,whole,own figure,x\n"
+               "CN-022,user,skew,/A;/B,0.5,dru:ab-skew,whole,own figure,x\n")
+        expect_run(f, "project_settings.py with length rows", run([sys.executable, os.path.join(ctx.scripts,
+                                                                   "project_settings.py"), pro]), 0, "wrote")
+        rules = fread(dru)
+        for want in ('(rule "a-length"', "(constraint length (min 20mm) (max 45mm))", "(constraint length (min 10mm))",
+                     "(constraint skew (max 0.5mm))"):
+            expect(f, want in rules, "the rule file lacks %r" % want)
+        for text, row in (("(constraint length (min 20mm) (max 45mm))", ("length", "20-45")),
+                          ("(constraint length (max 30mm))", ("max_length", "30")),
+                          ("(constraint length (min 10mm))", ("min_length", "10")),
+                          ("(constraint skew (max 0.5mm))", ("skew", "0.5")),
+                          ("(constraint via_count (max 0))", ("no_vias", "0")),
+                          ("(constraint via_count (max 2))", ("max_vias", "2")),
+                          ("(constraint diff_pair_gap (min 0.2mm))", None)):
+            expect(f, ps.row_of_constraint(text) == row, "%s read back as %r" % (text, ps.row_of_constraint(text)))
+        expect_run(f, "--compare on the files as written", c4f_compare(ctx, pro), 0, "against the tables: 0 differences")
+        tables = dict((n, fread(os.path.join(design, n))) for n in sorted(os.listdir(design)) if n.endswith(".csv"))
+        # changes made in KiCad's Board Setup
+        d = json.loads(fread(pro))
+        for c in d["net_settings"]["classes"]:
+            if c["name"] == "Signal":
+                c["track_width"] = 0.4
+        d["net_settings"]["netclass_patterns"].append({"netclass": "Signal", "pattern": "/VBAT_SENSE"})
+        d["net_settings"]["netclass_assignments"] = {"/C": "Signal"}
+        d["board"]["design_settings"]["rules"]["min_track_width"] = 0.1
+        fwrite(pro, json.dumps(d, indent=2))
+        fwrite(dru, fread(dru).replace("(constraint skew (max 0.5mm))", "(constraint skew (max 0.8mm))") +
+               '\n(rule "bus-no-vias"\n\t(condition "A.NetName == \'/D\' || A.NetName == \'/E\'")\n'
+               '\t(constraint via_count (max 0)))\n')
+        res = c4f_compare(ctx, pro)
+        expect_run(f, "--compare after changes in KiCad", res, 1,
+                   "- net class Signal width: KiCad 0.4, constraints.csv CN-002 says 0.25",
+                   "carry it in: change CN-002 limit to 0.4 under a decision",
+                   "- class Signal nets: KiCad adds /C, /VBAT_SENSE",
+                   "carry it in: add /C;/VBAT_SENSE to the objects of CN-001, CN-002 under a decision",
+                   "- board minimum min_track_width: KiCad 0.1, fab-capabilities.csv min_track rule_value 0.127",
+                   "carry it in: change the min_track row's rule_value to 0.1 under a decision",
+                   "- rule ab-skew: KiCad (constraint skew (max 0.8mm)), constraints.csv CN-022 says "
+                   "(constraint skew (max 0.5mm))",
+                   "carry it in: change constraints.csv CN-022 to kind skew limit 0.8 under a decision",
+                   "- rule bus-no-vias: in the rule file, no constraints.csv row",
+                   "carry it in: add a row: kind no_vias limit 0, objects /D;/E, enforced_by dru:bus-no-vias",
+                   "against the tables: 5 differences. Nothing written")
+        expect(f, tables == dict((n, fread(os.path.join(design, n))) for n in tables), "--compare changed a table")
+        # a class dropped in KiCad, a pattern removed, a rule removed
+        d["net_settings"]["classes"] = [c for c in d["net_settings"]["classes"] if c["name"] != "Signal"]
+        d["net_settings"]["netclass_patterns"] = []
+        d["net_settings"]["netclass_assignments"] = {}
+        fwrite(pro, json.dumps(d, indent=2))
+        fwrite(dru, fread(dru).replace('(rule "b-min"', '(rule "b-min-renamed"'))
+        expect_run(f, "--compare with a class, its nets and a rule gone", c4f_compare(ctx, pro), 1,
+                   "net class Signal: constraints.csv CN-001, CN-002 sets it; KiCad's project file lacks it",
+                   "class Signal nets: KiCad drops /A, /B", "rule b-min: constraints.csv CN-021 gives it; the rule "
+                   "file lacks it", "rule b-min-renamed: in the rule file, no constraints.csv row")
+        # refusals: a length limit that is not "min-max", a minimum above the maximum
+        for limit, msg in (("45", 'a length row\'s limit is "min-max"'), ("45-20", "minimum above its maximum")):
+            fwrite(cons, tables["constraints.csv"].replace("/A,20-45,", "/A,%s," % limit))
+            expect_run(f, "--compare with length limit %s" % limit, c4f_compare(ctx, pro), 2, msg)
+    return f
+
+
+def test_c4f_kicad_rules(ctx):
+    """With KiCad, on the built fixture: a failing check: row and NO TRACK stop fab.py, and neither --waive nor
+    --out-of-sync passes them; a review: row with no verdict stops it; a class width changed in the project file
+    stops it with the difference in table terms and a pointer to --compare. The dru: kinds min_length, length and
+    skew write rules KiCad's DRC parses: each fails on a fixture net that breaks it and passes when it is met."""
+    ctx.need_cli()
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = c4f_project(ctx, os.path.join(tmp, "rules"))
+        if not expect_run(f, "build.py before the board checkpoint", build_run(proj), 0, "fab skipped: "):
+            return f
+        pcb = os.path.join(proj, "hardware", "fixture.kicad_pcb")
+        checkpoint_board(ctx, proj, pcb)
+        out = os.path.join(proj, "hardware", "fab")
+        fab = [sys.executable, os.path.join(proj, SK, "fab.py"), pcb, out, "--date", "2026-01-02"]
+        both = ["--waive", "DC-001", "--out-of-sync", "DC-001"]
+        if not expect_run(f, "fab.py on the built fixture", run(fab), 0, "Constraint checks (check: rows of "
+                          "design/constraints.csv, ", "1 row, 1 passed, 0 failed, 0 not measured",
+                          "Consistency (FB-01): pass"):
+            return f
+        cons = os.path.join(proj, "design", "constraints.csv")
+        base = fread(cons)
+        for row, want in (("CN-030,user,net_length,net:/A,5,check:net_length CN-030,whole,own figure,x",
+                           "constraint CN-030 (check:net_length): FAIL"),
+                          ("CN-031,user,net_length,net:/UNROUTED,20,check:net_length CN-031,whole,own figure,x",
+                           "constraint CN-031 (check:net_length): NO TRACK"),
+                          ("CN-032,user,clearance,/A,0.2,review:BD-28,whole,own figure,no script fits",
+                           "constraint CN-032 (review:BD-28): no board review is recorded")):
+            fwrite(cons, base + row + "\n")
+            for flag in ([], both):
+                expect_run(f, "fab.py with %s, %s" % (row.split(",")[0], flag or "no flag"), run(fab + flag), 1,
+                           want, "never overridden", "Nothing written")
+        fwrite(cons, base)
+        # a class width changed in KiCad: the settings problem in table terms, pointing at --compare
+        pro = os.path.join(proj, "hardware", "fixture.kicad_pro")
+        kept = fread(pro)
+        d = json.loads(kept)
+        for c in d["net_settings"]["classes"]:
+            if c["name"] == "Signal":
+                c["track_width"] = 0.4
+        fwrite(pro, json.dumps(d, indent=2, sort_keys=True) + "\n")
+        expect_run(f, "fab.py with a class width changed in KiCad", run(fab + both), 1,
+                   "fixture.kicad_pro differs from what project_settings.py writes from the tables",
+                   "net class Signal width: KiCad 0.4, constraints.csv CN-002 says 0.25 (carry it in: change CN-002 "
+                   "limit to 0.4", "`project_settings.py hardware/fixture.kicad_pro --compare`", "never overridden")
+        fwrite(pro, kept)
+        # min_length, length and skew through KiCad's DRC: /A is 15.2 mm and /B 20.2 mm of track on the fixture
+        bc = ctx.module("board_check", "board_check_rules_kicad")
+        b = bc.Board(pcb)
+        lengths = dict((n, round(sum(t["length"] for t in b.tracks if t["net"] == n), 2)) for n in ("/A", "/B"))
+        if not expect(f, lengths == {"/A": 15.2, "/B": 20.2}, "the fixture's track lengths changed: %r" % lengths):
+            return f
+        rep = os.path.join(tmp, "drc.json")
+        for rows, want in (("CN-040,user,min_length,/A,50,dru:a-min", "length_out_of_range rule 'a-min' min length 50"),
+                           ("CN-040,user,min_length,/A,10,dru:a-min", None),
+                           ("CN-041,user,length,/A,1-2,dru:a-length", "length_out_of_range rule 'a-length' max length 2"),
+                           ("CN-041,user,length,/A,20-45,dru:a-length",
+                            "length_out_of_range rule 'a-length' min length 20"),
+                           ("CN-041,user,length,/A,10-45,dru:a-length", None),
+                           ("CN-042,user,skew,/A;/B,0.5,dru:ab-skew", "skew_out_of_range rule 'ab-skew' max skew 0.5"),
+                           ("CN-042,user,skew,/A;/B,10,dru:ab-skew", None)):
+            fwrite(cons, base + rows + ",whole,own figure,x\n")
+            res = run([sys.executable, os.path.join(proj, SK, "project_settings.py"), pro])
+            if not expect(f, res[0] == 0, "project_settings.py with %s: %s" % (rows, res[1])):
+                continue
+            res = run([ctx.cli, "pcb", "drc", "--format", "json", "--severity-all", "-o", rep, pcb])
+            if not expect(f, res[0] == 0 and os.path.isfile(rep), "DRC with %s: %s" % (rows, res[1])):
+                continue
+            found = ["%s rule '%s' %s" % (v["type"], (re.findall(r"rule '([^']+)'", v["description"]) or [""])[0],
+                                          re.sub(r"\.?0+ mm", "", v["description"].split("' ", 1)[-1]))
+                     for v in json.load(open(rep, encoding="utf-8")).get("violations", [])
+                     if v["type"] in ("length_out_of_range", "skew_out_of_range")]
+            if want is None:
+                expect(f, found == [], "DRC with %s met: %r" % (rows, found))
+            else:
+                expect(f, len(found) == 1 and found[0].startswith(want), "DRC with %s broken: %r" % (rows, found))
+        fwrite(cons, base)
+    return f
+
+
+SCRIPT_TESTS += [
+    ("C4b fab: accepted DRC items by key, an expected note gone", test_c4f_drc_accepted),
+    ("C4b fab: no order files from a hand edit not yet carried in", test_c4f_hand_edit),
+    ("C4b fab: no order files before the board checkpoint or from a stack-up that drifted", test_c4f_gates),
+    ("C4b fab: three classes; --waive and --out-of-sync each pass only their own", test_c4f_waivers),
+    ("C4b fab: nets against the schematic, ERC against the expected items, a stale netlist", test_c4f_sync_units),
+    ("C4b KiCad: fab.py proves the board agrees with the schematic (ERC, fresh netlist, banner)", test_c4f_kicad_sync),
+    ("C4b board_check: the board's meaning hash ignores fills, UUIDs and order, not a moved track", test_c4f_meaning_hash),
+    ("C4b fab: a part not fitted never reaches an assembler; SMD by attribute", test_c4f_not_fitted),
+    ("C4b fab: board count and spares on the BOM", test_c4f_counts),
+    ("C4b fab: the output folder, the drawing's designators, the rule files from the tables", test_c4f_folder_drawing_settings),
+    ("C4b KiCad: order notes, assembly drawing, impedance figures, a violation accepted by key", test_c4f_kicad_outputs),
+    ("C4b fab: every check: and review: row of constraints.csv holds; never overridden", test_c4f_rules_units),
+    ("C4b project_settings --compare: KiCad's settings in table terms; length kinds", test_c4f_compare),
+    ("C4b KiCad: fab.py stops on a net rule not met; min_length, length and skew through DRC", test_c4f_kicad_rules),
+]
+# ------------------------------------------------ end of C4b fab
+
+# ------------------------------------------------ C4b: board_check.py
+# The new checks, each on a small board written here with a planted fault and its clean twin: pad_snap,
+# contain, stackup, path_width, pad_join, fill_area, the neck and run options of plane_one_piece, escape,
+# floorplan, the area_budget aid, compare with --scope and --self-test, and the older checks' fixes
+# (via_count and plated holes, keepout and an item on its edge). silk reads KiCad's DRC, so it runs with KiCad.
+
+C4B_LAYERS = ('  (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) '
+              '(5 "F.SilkS" user "F.Silkscreen") (7 "B.SilkS" user "B.Silkscreen") (1 "F.Mask" user) '
+              '(3 "B.Mask" user) (25 "Edge.Cuts" user) (31 "F.CrtYd" user "F.Courtyard") (35 "F.Fab" user))\n')
+C4B_STACK = ('(stackup (layer "F.Mask" (type "Top Solder Mask") (thickness 0.01)) '
+             '(layer "F.Cu" (type "copper") (thickness 0.035)) '
+             '(layer "dielectric 1" (type "prepreg") (thickness 0.2) (material "7628") (epsilon_r 4.4) (loss_tangent 0.02)) '
+             '(layer "In1.Cu" (type "copper") (thickness 0.0152)) '
+             '(layer "dielectric 2" (type "core") (thickness 1.065) (material "FR4") (epsilon_r 4.6) (loss_tangent 0.02)) '
+             '(layer "In2.Cu" (type "copper") (thickness 0.0152)) '
+             '(layer "dielectric 3" (type "prepreg") (thickness 0.2) (material "7628") (epsilon_r 4.4) (loss_tangent 0.02)) '
+             '(layer "B.Cu" (type "copper") (thickness 0.035)) '
+             '(layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01)))')
+C4B_STACKUP_CSV = ("layer,kind,thickness_mm,material,dk,source\n"
+                   ",board,1.6,CODE-4L,,datasheets/stackup_2026-01-02.txt\n"
+                   "F.Mask,mask,0.01,,,\nF.Cu,copper,0.035,,,\ndielectric 1,prepreg,0.2,7628,4.4,\n"
+                   "In1.Cu,copper,0.0152,,,\ndielectric 2,core,1.065,FR4,4.6,\nIn2.Cu,copper,0.0152,,,\n"
+                   "dielectric 3,prepreg,0.2,7628,4.4,\nB.Cu,copper,0.035,,,\nB.Mask,mask,0.01,,,\n")
+
+
+def c4b_uid(*key):
+    import hashlib
+    h = hashlib.sha1("/".join(str(k) for k in key).encode()).hexdigest()
+    return "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:32])
+
+
+def c4b_fp(ref, x, y, pads, crt=None, extra="", attr="smd"):
+    """A footprint at (x, y): pads are (number, local x, local y, w, h, net[, "thru"]); crt the courtyard
+    box (local x1, y1, x2, y2), else the pads' box grown by 0.25 mm."""
+    if crt is None:
+        crt = (min(p[1] - p[3] / 2 for p in pads) - 0.25, min(p[2] - p[4] / 2 for p in pads) - 0.25,
+               max(p[1] + p[3] / 2 for p in pads) + 0.25, max(p[2] + p[4] / 2 for p in pads) + 0.25)
+    out = ['  (footprint "c4b:%s" (layer "F.Cu") (uuid "%s") (at %s %s)' % (ref, c4b_uid("fp", ref), x, y),
+           '    (property "Reference" "%s" (at 0 -2 0) (layer "F.SilkS") (uuid "%s") (effects (font (size 0.8 0.8) '
+           '(thickness 0.15))))' % (ref, c4b_uid("ref", ref)),
+           '    (fp_text user "${REFERENCE}" (at 0 0 0) (layer "F.Fab") (uuid "%s") (effects (font (size 0.5 0.5) '
+           '(thickness 0.08))))' % c4b_uid("fab", ref),
+           '    (attr %s)' % attr,
+           '    (fp_rect (start %s %s) (end %s %s) (stroke (width 0.05) (type default)) (fill no) (layer "F.CrtYd") '
+           '(uuid "%s"))' % (crt + (c4b_uid("crt", ref),))]
+    for p in pads:
+        num, px, py, w, h, net = p[:6]
+        netpart = ' (net "%s")' % net if net else ""
+        if len(p) > 6:
+            out.append('    (pad "%s" thru_hole circle (at %s %s) (size %s %s) (drill %s) (layers "*.Cu" "*.Mask")%s '
+                       '(uuid "%s"))' % (num, px, py, w, h, round(w * 0.5, 2), netpart, c4b_uid("pad", ref, num)))
+        else:
+            out.append('    (pad "%s" smd rect (at %s %s) (size %s %s) (layers "F.Cu" "F.Mask" "F.Paste")%s (uuid "%s"))'
+                       % (num, px, py, w, h, netpart, c4b_uid("pad", ref, num)))
+    return "\n".join(out) + extra + ")\n"
+
+
+def c4b_seg(x1, y1, x2, y2, net, w=0.25, layer="F.Cu"):
+    return '  (segment (start %s %s) (end %s %s) (width %s) (layer "%s") (net "%s") (uuid "%s"))\n' % (
+        x1, y1, x2, y2, w, layer, net, c4b_uid("seg", x1, y1, x2, y2, net, layer))
+
+
+def c4b_via(x, y, net, size=0.6):
+    return '  (via (at %s %s) (size %s) (drill 0.3) (layers "F.Cu" "B.Cu") (net "%s") (uuid "%s"))\n' % (
+        x, y, size, net, c4b_uid("via", x, y))
+
+
+def c4b_zone(name, net, layer, outline, fills=None, connect="yes", keepout=""):
+    pts = lambda ps: "(pts %s)" % " ".join("(xy %s %s)" % q for q in ps)       # noqa: E731
+    filled = "".join('    (filled_polygon (layer "%s") %s)\n' % (layer, pts(p)) for p in (fills or []))
+    return ('  (zone (net "%s") (layer "%s") (uuid "%s") (name "%s") (hatch edge 0.5)\n'
+            '    (connect_pads %s(clearance 0.2)) (min_thickness 0.2) (filled_areas_thickness no)\n%s'
+            '    (fill%s (thermal_gap 0.3) (thermal_bridge_width 0.3))\n    (polygon %s)\n%s  )\n'
+            % (net, layer, c4b_uid("zone", name), name, connect + " " if connect else "", keepout,
+               " yes" if fills else "", pts(outline), filled))
+
+
+def c4b_board(items, thickness=1.6, stack=True, size=(40, 30)):
+    return ('(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")\n'
+            '  (general (thickness %s) (legacy_teardrops no))\n  (paper "A4")\n' % thickness + C4B_LAYERS +
+            '  (setup %s(pad_to_mask_clearance 0))\n' % (C4B_STACK + " " if stack else "") + "".join(items) +
+            '  (gr_rect (start 0 0) (end %s %s) (stroke (width 0.1) (type default)) (fill no) (layer "Edge.Cuts") '
+            '(uuid "%s"))\n  (embedded_fonts no)\n)\n' % (size[0], size[1], c4b_uid("edge")))
+
+
+class C4bProject:
+    """A project folder with hardware/board.kicad_pcb and design/, for board_check runs by --board."""
+
+    def __init__(self, ctx, tmp, name):
+        self.ctx = ctx
+        self.root = os.path.join(tmp, name)
+        self.board = os.path.join(self.root, "hardware", "board.kicad_pcb")
+        self.design = os.path.join(self.root, "design")
+        os.makedirs(os.path.dirname(self.board))
+        os.makedirs(self.design)
+
+    def put(self, items, **kw):
+        fwrite(self.board, c4b_board(items, **kw))
+        return self
+
+    def check(self, name, objects, limit=None, *more):
+        args = [name, "--board", self.board, "--objects", objects, "--no-repour"] + list(more)
+        if limit is not None:
+            args += ["--limit", str(limit)]
+        return chk(self.ctx, "board_check.py", *args)
+
+
+def c4b_case(f, proj, what, items, check, objects, limit, code, *texts, **kw):
+    """Write the board, run one check, and expect its exit code and texts."""
+    proj.put(items, **kw)
+    return expect_run(f, what, proj.check(check, objects, limit), code, *texts)
+
+
+def test_c4b_snap_contain_path(ctx):
+    """pad_snap: a run ending off the anchor fails, accepted passes, an acceptance no longer needed fails.
+    contain: a part over the edge of its area fails. path_width: a thin piece on the series path fails, a neck
+    inside an allowed courtyard passes, a long branch to a part that is not a match part fails."""
+    f = []
+    r1 = c4b_fp("R1", 10, 10, [("1", -0.8, 0, 0.9, 0.95, "/A"), ("2", 0.8, 0, 0.9, 0.95, "/B")])
+    r2 = c4b_fp("R2", 20, 10, [("1", -0.8, 0, 0.9, 0.95, "/B"), ("2", 0.8, 0, 0.9, 0.95, "/C")])
+    with tempfile.TemporaryDirectory() as tmp:
+        p = C4bProject(ctx, tmp, "snap")
+        on = c4b_seg(10.8, 10, 19.2, 10, "/B")
+        off = c4b_seg(11.0, 10, 19.2, 10, "/B")
+        c4b_case(f, p, "pad_snap with every run on its anchor", [r1, r2, on], "pad_snap", "", None, 0,
+                 "0 runs end off the anchor")
+        c4b_case(f, p, "pad_snap with a run 0.2 mm off R1.2's anchor", [r1, r2, off], "pad_snap", "", None, 1,
+                 "R1.2 (/B) on F.Cu: a run ends at (11.000, 10.000), 0.200 mm from the anchor")
+        c4b_case(f, p, "pad_snap with the run accepted", [r1, r2, off], "pad_snap", "accept:R1.2", None, 0,
+                 "1 runs end off the anchor (1 accepted)")
+        c4b_case(f, p, "pad_snap with an acceptance no longer needed", [r1, r2, on], "pad_snap", "accept:R1.2", None, 1,
+                 "accept:R1.2 is not needed any more")
+        # contain: R1's courtyard reaches 11.5; the area ends at 12 (inside by 0.5) or 11.3 (outside by 0.2)
+        c4b_case(f, p, "contain with R1 inside its area", [r1], "contain", "R1;area:5,5,12,15", 0.02, 0,
+                 "inside the edge")
+        c4b_case(f, p, "contain with R1 over the area's edge", [r1], "contain", "R1;area:5,5,11.3,15", None, 1,
+                 "OUTSIDE the edge", "NOT CONTAINED")
+        # path_width: R1.2 to R2.1 on /B at 0.4 mm, a 0.2 mm piece in the middle, a branch to R3
+        r3 = c4b_fp("R3", 15, 15, [("1", -0.8, 0, 0.9, 0.95, "/B"), ("2", 0.8, 0, 0.9, 0.95, "/D")])
+        full = [c4b_seg(10.8, 10, 15, 10, "/B", 0.4), c4b_seg(15, 10, 19.2, 10, "/B", 0.4)]
+        thin = [c4b_seg(10.8, 10, 15, 10, "/B", 0.4), c4b_seg(15, 10, 19.2, 10, "/B", 0.2)]
+        neck = [c4b_seg(10.8, 10, 11.4, 10, "/B", 0.2), c4b_seg(11.4, 10, 19.2, 10, "/B", 0.4)]
+        branch = [c4b_seg(15, 10, 14.2, 10, "/B", 0.2), c4b_seg(14.2, 10, 14.2, 15, "/B", 0.2)]
+        c4b_case(f, p, "path_width at full width", [r1, r2] + full, "path_width", "R1.2;R2.1", 0.35, 0,
+                 "series path 8.400 mm in 2 pieces")
+        c4b_case(f, p, "path_width with a thin piece", [r1, r2] + thin, "path_width", "R1.2;R2.1", 0.35, 1,
+                 "piece 0.2 mm wide from (15.000, 10.000) to (19.200, 10.000) on F.Cu  UNDER 0.35")
+        c4b_case(f, p, "path_width with a neck inside R1's courtyard", [r1, r2] + neck, "path_width",
+                 "R1.2;R2.1;allow:R1", 0.35, 0, "inside the courtyard of R1 (allowed)")
+        c4b_case(f, p, "path_width with a neck nobody allowed", [r1, r2] + neck, "path_width", "R1.2;R2.1", 0.35, 1,
+                 "UNDER 0.35")
+        c4b_case(f, p, "path_width with a long branch to R3", [r1, r2, r3] + full + branch, "path_width",
+                 "R1.2;R2.1;branch:2", 0.35, 1, "branch to R3.1 (not a match part)", "LONGER THAN 2")
+        c4b_case(f, p, "path_width with R3 a match part", [r1, r2, r3] + full + branch, "path_width",
+                 "R1.2;R2.1;branch:2;match:R3", 0.35, 0, "match branch to R3.1")
+    return f
+
+
+def test_c4b_stackup(ctx):
+    """stackup: the board file's stack-up against design/stackup.csv: equal passes; a dielectric of another
+    thickness, material or dk, a board of another ordered thickness, and a record file not in the project fail."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        p = C4bProject(ctx, tmp, "stack")
+        os.makedirs(os.path.join(p.root, "datasheets"))
+        fwrite(os.path.join(p.root, "datasheets", "stackup_2026-01-02.txt"), "the board maker's stack-up record\n")
+        fwrite(os.path.join(p.design, "stackup.csv"), C4B_STACKUP_CSV)
+        c4b_case(f, p, "stackup as recorded", [], "stackup", "", None, 0,
+                 "7 copper and dielectric layers compared, 2 masks; total 1.565 mm")
+        for what, old, new, said in (
+                ("a prepreg of another thickness", "dielectric 1,prepreg,0.2,", "dielectric 1,prepreg,0.107,",
+                 "dielectric 1 thickness 0.2 mm, the record says 0.107"),
+                ("another material", "dielectric 2,core,1.065,FR4,", "dielectric 2,core,1.065,HIGH-TG,",
+                 "dielectric 2 material 'FR4', the record says 'HIGH-TG'"),
+                ("another dk", "dielectric 3,prepreg,0.2,7628,4.4", "dielectric 3,prepreg,0.2,7628,4.1",
+                 "dielectric 3 dielectric constant 4.4, the record says 4.1"),
+                ("two sub-layers in the record", "dielectric 1,prepreg,0.2,7628,4.4,\n",
+                 "dielectric 1,prepreg,0.1,7628,4.4,\ndielectric 1,prepreg,0.1,7628,4.4,\n",
+                 "dielectric 1 has 1 sub-layers in the board, 2 in the record"),
+                ("a record file not in the project", "datasheets/stackup_2026-01-02.txt", "datasheets/gone.txt",
+                 "source datasheets/gone.txt is not in the project")):
+            fwrite(os.path.join(p.design, "stackup.csv"), C4B_STACKUP_CSV.replace(old, new))
+            expect_run(f, "stackup with %s" % what, p.check("stackup", ""), 1, said)
+        fwrite(os.path.join(p.design, "stackup.csv"), C4B_STACKUP_CSV)
+        c4b_case(f, p, "stackup with the board at 1.2 mm", [], "stackup", "", None, 1,
+                 "board thickness 1.2 mm in the board file, the record says 1.6 mm", thickness=1.2)
+        c4b_case(f, p, "stackup on a board with no stack-up", [], "stackup", "", None, 1,
+                 "the board file has no stack-up", stack=False)
+        # no check:stackup row: the check still runs whenever design/stackup.csv exists
+        p.put([], thickness=1.2)
+        plain = ["--board", p.board, "--no-repour"]
+        expect_run(f, "stackup with no check:stackup row", chk(ctx, "board_check.py", "stackup", *plain), 1,
+                   "FAIL design/stackup.csv stackup", "board thickness 1.2 mm in the board file")
+        expect_run(f, "every check, no constraints, a stack-up record", chk(ctx, "board_check.py", *plain), 1,
+                   "FAIL design/stackup.csv stackup")
+        os.remove(os.path.join(p.design, "stackup.csv"))
+        expect_run(f, "stackup with no record and no row", chk(ctx, "board_check.py", "stackup", *plain), 0,
+                   "no constraint enforced by check:stackup")
+    return f
+
+
+def test_c4b_fills(ctx):
+    """pad_join: a pad inside its fill, solid, passes; a pad the fill keeps clear of fails, and so does a thermal
+    connection. fill_area: under the least area fails, a drop against a baseline fails. plane_one_piece neck:
+    two halves joined by a strip narrower than the neck fail, a wide join passes. run: a long track on the plane's
+    layer fails."""
+    f = []
+    sq = [(2, 2), (30, 2), (30, 20), (2, 20)]
+    r1 = c4b_fp("R1", 10, 10, [("1", -0.8, 0, 0.9, 0.95, "GND"), ("2", 0.8, 0, 0.9, 0.95, "/A")])
+    clear = [(2, 2), (30, 2), (30, 20), (2, 20), (2, 9.3), (8.5, 9.3), (8.5, 10.7), (9.9, 10.7), (9.9, 9.3), (2, 9.3)]
+    with tempfile.TemporaryDirectory() as tmp:
+        p = C4bProject(ctx, tmp, "fills")
+        c4b_case(f, p, "pad_join with the pad in its fill", [r1, c4b_zone("GND fill", "GND", "F.Cu", sq, [sq])],
+                 "pad_join", "R1.1", 50, 0, "R1.1 (GND): 100 % of its edge meets the fill", "connection solid")
+        c4b_case(f, p, "pad_join with the fill clear of the pad", [r1, c4b_zone("GND fill", "GND", "F.Cu", sq, [clear])],
+                 "pad_join", "R1.1", 50, 1, "R1.1 (GND): 0 % of its edge meets the fill", "NOT JOINED SOLID")
+        c4b_case(f, p, "pad_join with thermal spokes", [r1, c4b_zone("GND fill", "GND", "F.Cu", sq, [sq], connect="")],
+                 "pad_join", "R1.1", 50, 1, "connection thermal (set by the zone)", "NOT JOINED SOLID")
+        c4b_case(f, p, "pad_join with no via near", [r1, c4b_zone("GND fill", "GND", "F.Cu", sq, [sq])],
+                 "pad_join", "R1.1;near:1", 50, 1, "nearest GND via none")
+        c4b_case(f, p, "pad_join with a via near", [r1, c4b_via(8.4, 10.9, "GND"), c4b_zone("GND fill", "GND", "F.Cu", sq, [sq])],
+                 "pad_join", "R1.1;near:1", 50, 0, "nearest GND via 0")
+        # fill_area: 28 x 18 = 504 mm2
+        c4b_case(f, p, "fill_area over the least area", [c4b_zone("GND fill", "GND", "F.Cu", sq, [sq])],
+                 "fill_area", "zone:GND fill", 300, 0, "504")
+        c4b_case(f, p, "fill_area under the least area", [c4b_zone("GND fill", "GND", "F.Cu", sq, [[(2, 2), (6, 2), (6, 6), (2, 6)]])],
+                 "fill_area", "zone:GND fill", 300, 1, "16")
+        base = os.path.join(tmp, "base.kicad_pcb")
+        fwrite(base, c4b_board([c4b_zone("GND fill", "GND", "F.Cu", sq, [sq])]))
+        c4b_case(f, p, "fill_area against a baseline, a third less", [c4b_zone("GND fill", "GND", "F.Cu", sq, [[(2, 2), (20, 2), (20, 20), (2, 20)]])],
+                 "fill_area", "zone:GND fill;baseline:%s" % base, None, 1, "-36 %")
+        c4b_case(f, p, "fill_area against a baseline, the same", [c4b_zone("GND fill", "GND", "F.Cu", sq, [sq])],
+                 "fill_area", "zone:GND fill;baseline:%s" % base, None, 0)
+        # the neck: two 10 x 10 halves joined by a 0.4 mm or a 3 mm strip, on In1.Cu
+        def halves(w):
+            y0, y1 = 10 - w / 2.0, 10 + w / 2.0
+            return [(2, 5), (12, 5), (12, y0), (18, y0), (18, 5), (28, 5), (28, 15), (18, 15), (18, y1), (12, y1),
+                    (12, 15), (2, 15)]
+        c4b_case(f, p, "plane_one_piece neck:1 with a 0.4 mm join", [c4b_zone("GND plane", "GND", "In1.Cu", sq, [halves(0.4)])],
+                 "plane_one_piece", "zone:GND plane;neck:1", None, 1, "2 pieces")
+        c4b_case(f, p, "plane_one_piece with a 0.4 mm join and no neck", [c4b_zone("GND plane", "GND", "In1.Cu", sq, [halves(0.4)])],
+                 "plane_one_piece", "zone:GND plane", None, 0)
+        c4b_case(f, p, "plane_one_piece neck:1 with a 3 mm join", [c4b_zone("GND plane", "GND", "In1.Cu", sq, [halves(3)])],
+                 "plane_one_piece", "zone:GND plane;neck:1", None, 0, "one piece")
+        c4b_case(f, p, "plane_one_piece run:5 with a 12 mm track on the plane's layer",
+                 [c4b_zone("GND plane", "GND", "In1.Cu", sq, [sq]), c4b_seg(5, 3, 17, 3, "/A", 0.2, "In1.Cu")],
+                 "plane_one_piece", "zone:GND plane;run:5", None, 1, "is 12.000 mm long (limit 5.0)", "TOO LONG")
+        c4b_case(f, p, "plane_one_piece run:5 with a 4 mm track",
+                 [c4b_zone("GND plane", "GND", "In1.Cu", sq, [sq]), c4b_seg(5, 3, 9, 3, "/A", 0.2, "In1.Cu")],
+                 "plane_one_piece", "zone:GND plane;run:5", None, 0)
+    return f
+
+
+def c4b_qfn(blocked):
+    """U1 with six pins along its bottom edge, each on a net that goes on to J1; with blocked, a row of two
+    resistors' pads sits across the ring in front of the pins."""
+    pins = [(str(i + 1), -1.25 + 0.5 * i, 1.0, 0.25, 0.6, "/S%d" % (i + 1)) for i in range(6)]
+    pins += [("7", -1.25, -1.0, 0.25, 0.6, "/T1"), ("8", 1.25, -1.0, 0.25, 0.6, "/T2")]
+    items = [c4b_fp("U1", 20, 10, pins, crt=(-1.6, -1.6, 1.6, 1.6)),
+             c4b_fp("J1", 20, 25, [(str(i + 1), -3.75 + 1.5 * i, 0, 1.0, 1.0, "/S%d" % (i + 1)) for i in range(6)])]
+    if blocked:
+        items += [c4b_fp("R1", 19, 11.8, [("1", -0.5, 0, 1.0, 0.4, "/X1"), ("2", 0.5, 0, 1.0, 0.4, "/X2")]),
+                  c4b_fp("R2", 21, 11.8, [("1", -0.5, 0, 1.0, 0.4, "/X3"), ("2", 0.5, 0, 1.0, 0.4, "/X4")])]
+    return items
+
+
+def test_c4b_escape_floorplan_budget(ctx):
+    """escape: six pins on one side with room for their tracks pass; a row of pads across the ring fails as too
+    few exits and boxed in. floorplan: a part in no zone, airwires that leave a zone and cross, a channel's net,
+    and a pad in a planned keep-out fail. area_budget: overlapping cleared shapes count once."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        p = C4bProject(ctx, tmp, "esc")
+        esc = "U1;track:0.1;space:0.1;via:0.4;ring:1.0;side:bottom"
+        c4b_case(f, p, "escape with the ring clear", c4b_qfn(False), "escape", esc, None, 0,
+                 "bottom side: 6 pins: 6 nets leave by track, 0 plane vias; they need 1.200 mm along the side")
+        c4b_case(f, p, "escape with a row of pads across the ring", c4b_qfn(True), "escape", esc, None, 1,
+                 "blocked by R1.1, R1.2, R2.1, R2.2", "TOO FEW EXITS", "BOXED IN")
+        c4b_case(f, p, "escape asking for 30 spare exits", c4b_qfn(False), "escape", esc, 30, 1, "TOO FEW EXITS")
+        # floorplan: two zones side by side, a channel along the bottom, a keep-out in the right zone
+        fl = C4bProject(ctx, tmp, "plan")
+        fwrite(os.path.join(fl.design, "floorplan.csv"), ",".join(ctx.h.TABLES["floorplan.csv"]) + "\n"
+               "zone,left,,0 0;20 0;20 30;0 30,,1,\nzone,right,,20 0;40 0;40 30;20 30,,2,\n"
+               "channel,bottom,F.Cu,0 26;40 26;40 30;0 30,/A,,\nkeepout,quiet,,30 2;38 2;38 8;30 8,,,\n")
+        ra = c4b_fp("R1", 10, 10, [("1", -0.8, 0, 0.9, 0.95, "/A"), ("2", 0.8, 0, 0.9, 0.95, "/B")])
+        rb = c4b_fp("R2", 30, 20, [("1", -0.8, 0, 0.9, 0.95, "/A"), ("2", 0.8, 0, 0.9, 0.95, "/B")])
+        rc = c4b_fp("R3", 10, 20, [("1", -0.8, 0, 0.9, 0.95, "/C"), ("2", 0.8, 0, 0.9, 0.95, "/D")])
+        rd = c4b_fp("R4", 30, 10, [("1", -0.8, 0, 0.9, 0.95, "/D"), ("2", 0.8, 0, 0.9, 0.95, "/C")])
+        route = [c4b_seg(9.2, 10, 9.2, 28, "/A"), c4b_seg(9.2, 28, 29.2, 28, "/A"), c4b_seg(29.2, 28, 29.2, 20, "/A")]
+        c4b_case(f, fl, "floorplan with parts in their zones", [ra, rb] + route, "floorplan", "", 0, 0,
+                 "parts per zone: left 1, right 1", "nets between zones: left - right: 2",
+                 "crossings among the airwires that leave a zone: 0", "keep-out quiet: clear")
+        c4b_case(f, fl, "floorplan with crossing airwires between the zones", [ra, rb, rc, rd] + route, "floorplan", "",
+                 0, 1, "crossings among the airwires that leave a zone: ", "(limit 0)", "/C crosses /D")
+        c4b_case(f, fl, "floorplan with a part off every zone", [ra, rb, c4b_fp("R9", 50, 10, [("1", 0, 0, 1, 1, "/Z")])],
+                 "floorplan", "", None, 1, "R9 at (50.000, 10.000) is in no zone")
+        c4b_case(f, fl, "floorplan with a pad in the keep-out", [ra, rb, c4b_fp("R5", 34, 5, [("1", 0, 0, 1, 1, "/Z")])],
+                 "floorplan", "", None, 1, "keep-out quiet: pad R5.1 on F.Cu")
+        c4b_case(f, fl, "floorplan: the channel's net in its channel", [ra, rb] + route, "floorplan", "", None, 0,
+                 "channel bottom: /A ")
+        # area_budget: 40 x 30 board, R1's box 2.3 x 1.45; a cleared rectangle and a fixed part inside it count once
+        ab = C4bProject(ctx, tmp, "budget")
+        fixed = c4b_fp("J1", 5, 5, [("1", 0, 0, 1, 1, "/Z")], crt=(-2, -2, 2, 2))
+        res = c4b_case(f, ab, "area_budget with a cleared corner and a fixed part inside it", [ra, fixed], "area_budget",
+                       "fixed:J1;clear:0,0,10,10", None, 0, "outline 1200.0 mm2; cleared 100.0 mm2", "free 1100.0 mm2",
+                       "parts: 1, from the courtyards on the board")
+        res = ab.check("area_budget", "fixed:J1;clear:0,0,10,10;skip:R1")
+        expect_run(f, "area_budget with R1 left out", res, 0, "parts: 0,", "left out: R1")
+        expect_run(f, "area_budget with a clear: that names nothing", ab.check("area_budget", "clear:nowhere"), 2,
+                   "clear:nowhere is neither a zone name on the board nor x1,y1,x2,y2")
+    return f
+
+
+def test_c4b_compare(ctx):
+    """compare: a board against a copy with new UUIDs, reordered items and a fill state is equal; a moved part
+    differs; --scope with that part passes and without it fails; --self-test finds every planted change."""
+    f = []
+    r1 = c4b_fp("R1", 10, 10, [("1", -0.8, 0, 0.9, 0.95, "/A"), ("2", 0.8, 0, 0.9, 0.95, "/B")])
+    r2 = c4b_fp("R2", 20, 10, [("1", -0.8, 0, 0.9, 0.95, "/B"), ("2", 0.8, 0, 0.9, 0.95, "/C")])
+    sq = [(2, 2), (30, 2), (30, 20), (2, 20)]
+    items = [r1, r2, c4b_seg(10.8, 10, 19.2, 10, "/B"), c4b_via(15, 12, "/B"), c4b_zone("GND fill", "GND", "B.Cu", sq, [sq])]
+    with tempfile.TemporaryDirectory() as tmp:
+        a, b = os.path.join(tmp, "a.kicad_pcb"), os.path.join(tmp, "b.kicad_pcb")
+        fwrite(a, c4b_board(items))
+        other = c4b_board([items[1], items[0], items[3], items[2], c4b_zone("GND fill", "GND", "B.Cu", sq)])
+        fwrite(b, re.sub(r'\(uuid "([0-9a-f]{8})', lambda m: '(uuid "%08x' % (int(m.group(1), 16) ^ 0xFFFF), other))
+        expect_run(f, "compare with new UUIDs, another order and no fill", chk(ctx, "board_check.py", "compare", a, b), 0,
+                   "differences: 0")
+        fwrite(b, c4b_board([items[0], r2.replace("(at 20 10)", "(at 20 10.5)")] + items[2:]))
+        expect_run(f, "compare with R2 moved", chk(ctx, "board_check.py", "compare", a, b), 1, "R2")
+        expect_run(f, "compare with R2 moved, R2 in scope", chk(ctx, "board_check.py", "compare", a, b, "--scope", "R2"),
+                   0, "0 out of scope")
+        expect_run(f, "compare with R2 moved, only R1 in scope",
+                   chk(ctx, "board_check.py", "compare", a, b, "--scope", "R1;net:/B"), 1, "OUT OF SCOPE: ")
+        fwrite(b, c4b_board([items[0], items[1], c4b_seg(10.8, 10, 19.2, 10.0004, "/B")] + items[3:]))
+        expect_run(f, "compare with a track end 0.0004 mm off", chk(ctx, "board_check.py", "compare", a, b), 0,
+                   "differences: 0")
+        expect_run(f, "compare with a track end 0.0004 mm off and --tol 0.0001",
+                   chk(ctx, "board_check.py", "compare", a, b, "--tol", "0.0001"), 1)
+        expect_run(f, "compare --self-test", chk(ctx, "board_check.py", "compare", "--self-test", a), 0,
+                   "every planted change found, no false difference")
+        expect_run(f, "compare with a scope item it cannot read",
+                   chk(ctx, "board_check.py", "compare", a, b, "--scope", "what:ever"), 2, "--scope item")
+    return f
+
+
+def test_c4b_older_fixes(ctx):
+    """via_count counts a footprint's plated holes as vias; keepout does not count an item that only touches
+    the area's edge and says where an item is inside; ref_plane does not count the plane's clearance ring round
+    the signal's own via as a gap."""
+    f = []
+    with tempfile.TemporaryDirectory() as tmp:
+        p = C4bProject(ctx, tmp, "older")
+        u1 = c4b_fp("U1", 10, 10, [("1", 0, 0, 2, 2, "GND"), ("2", 0.6, 0.6, 0.6, 0.6, "GND", "thru"),
+                                   ("3", -0.6, 0.6, 0.6, 0.6, "GND", "thru")])
+        c4b_case(f, p, "via_count with two plated holes in the pad", [u1], "via_count", "U1.1;within:0.5", 2, 0)
+        c4b_case(f, p, "via_count asking for three", [u1], "via_count", "U1.1;within:0.5", 3, 1)
+        r1 = c4b_fp("R1", 10, 10, [("1", -0.8, 0, 0.9, 0.95, "/A"), ("2", 0.8, 0, 0.9, 0.95, "/B")])
+        edge = c4b_seg(11.875, 5, 11.875, 15, "/C")      # its copper ends on the area's edge
+        c4b_case(f, p, "keepout with a track along its edge", [edge], "keepout", "area:12,5,20,15", None, 0)
+        c4b_case(f, p, "keepout with R1 inside", [r1, edge], "keepout", "area:5,5,12,15", None, 1, "R1")
+        # ref_plane: the plane's clearance ring round the signal's own via is not a gap; a slot elsewhere is
+        def plane(hole):
+            x1, y1, x2, y2 = hole
+            return c4b_zone("GND plane", "GND", "In1.Cu", [(2, 2), (30, 2), (30, 20), (2, 20)],
+                            [[(2, 2), (30, 2), (30, 20), (2, 20), (2, y1), (x1, y1), (x1, y2), (x2, y2), (x2, y1), (2, y1)]])
+        sig = [c4b_seg(5, 10, 15, 10, "/S"), c4b_seg(15, 10, 25, 10, "/S", 0.25, "B.Cu"), c4b_via(15, 10, "/S")]
+        c4b_case(f, p, "ref_plane with the ring round the signal's own via", sig + [plane((14.6, 9.6, 15.4, 10.4))],
+                 "ref_plane", "/S;plane:GND on In1.Cu", None, 0, "/S: 0.000 of 20.000 mm not over the plane")
+        c4b_case(f, p, "ref_plane with a slot under the track", sig + [plane((19.5, 9, 20.5, 11))],
+                 "ref_plane", "/S;plane:GND on In1.Cu", None, 1, "GAP")
+    return f
+
+
+def test_c4b_kicad_silk(ctx):
+    """With KiCad: silk on a small board. Clean passes; a designator twice on the fab layer, a label far from its
+    part, a text under the height, and an accepted DRC item that has gone fail; a DRC silk item fails until
+    design/drc-accepted.csv names it."""
+    ctx.need_cli()
+    f = []
+    r1 = c4b_fp("R1", 10, 10, [("1", -0.8, 0, 0.9, 0.95, "/A"), ("2", 0.8, 0, 0.9, 0.95, "/B")])
+    r2 = c4b_fp("R2", 20, 10, [("1", -0.8, 0, 0.9, 0.95, "/B"), ("2", 0.8, 0, 0.9, 0.95, "/C")])
+    label = ('  (gr_text "PWR" (at 10 13 0) (layer "F.SilkS") (uuid "%s") (effects (font (size 1 1) '
+             '(thickness 0.15))))\n' % c4b_uid("label"))
+    with tempfile.TemporaryDirectory() as tmp:
+        p = C4bProject(ctx, tmp, "silk")
+        c4b_case(f, p, "silk on the clean board", [r1, r2, label], "silk", "label:R1=PWR;height:0.8;stroke:0.15", None, 0,
+                 "KiCad's DRC: 0 silkscreen items")
+        twice = r1.replace("(attr smd)", '(fp_text user "${REFERENCE}" (at 0 0.5 0) (layer "F.Fab") (uuid "%s") '
+                           '(effects (font (size 0.5 0.5) (thickness 0.08))))\n    (attr smd)' % c4b_uid("fab2"))
+        c4b_case(f, p, "silk with R1's designator twice on the fab layer", [twice, r2, label], "silk", "", None, 1,
+                 "R1: designator on the fab layer 2 times")
+        far = label.replace("(at 10 13 0)", "(at 10 20 0)")
+        c4b_case(f, p, "silk with the label 9 mm from R1", [r1, r2, far], "silk", "label:R1=PWR", None, 1,
+                 "label 'PWR' is ", "mm from R1 (at most 3")
+        small = label.replace("(size 1 1)", "(size 0.6 0.6)")
+        c4b_case(f, p, "silk with a text under the height", [r1, r2, small], "silk", "height:0.8", None, 1,
+                 "text 'PWR' on F.SilkS: height 0.6 mm (at least 0.8)")
+        on_pad = label.replace("(at 10 13 0)", "(at 9.2 10 0)")
+        res = c4b_case(f, p, "silk with the label on R1's pad", [r1, r2, on_pad], "silk", "", None, 1, "DRC silk")
+        rep = os.path.join(tmp, "drc.json")
+        run([ctx.cli, "pcb", "drc", "--format", "json", "--severity-all", "-o", rep, p.board])
+        try:
+            with open(rep, encoding="utf-8") as fh:
+                items = [v for v in json.load(fh).get("violations", []) if v.get("type", "").startswith("silk")]
+        except (OSError, ValueError):
+            items = []
+        if expect(f, items, "KiCad's DRC gave no silk item for the label on a pad"):
+            cols = ctx.h.TABLES["drc-accepted.csv"]
+            lines = []
+            for v in items:
+                row = ctx.h.accepted_row_text(v)
+                row["decision"] = "DC-001"
+                lines.append(",".join('"%s"' % row[c] if "," in row[c] else row[c] for c in cols))
+            fwrite(os.path.join(p.design, "drc-accepted.csv"), ",".join(cols) + "\n" + "\n".join(lines) + "\n")
+            expect_run(f, "silk with the label's DRC items accepted", p.check("silk", ""), 0, "accepted (DC-001)")
+            p.put([r1, r2, label])
+            expect_run(f, "silk with an accepted item gone", p.check("silk", ""), 1)
+    return f
+
+
+SCRIPT_TESTS += [
+    ("C4b board_check: pad_snap, contain, path_width", test_c4b_snap_contain_path),
+    ("C4b board_check: stackup against design/stackup.csv", test_c4b_stackup),
+    ("C4b board_check: pad_join, fill_area, plane neck and run", test_c4b_fills),
+    ("C4b board_check: escape, floorplan, area_budget", test_c4b_escape_floorplan_budget),
+    ("C4b board_check: compare in meaning, --scope, --tol, --self-test", test_c4b_compare),
+    ("C4b board_check: via_count plated holes, keepout edge, ref_plane via ring", test_c4b_older_fixes),
+    ("C4b KiCad: silk with KiCad's DRC and accepted items", test_c4b_kicad_silk),
+]
+# ------------------------------------------------ end of C4b board
+# ======================================================================== end of C4b section
+
+
 
 def run_script_tests(root, results):
     if not os.path.isfile(os.path.join(root, "tests", "fixtures.py")):
@@ -6520,6 +9568,10 @@ def main():
     failures, skip = check_summary_block(root)
     results.report("report summary block copies match", failures, skip)
     results.report("decision-log entry form copies match", check_decision_entry(root))
+    failures, skip = check_modes_match(root)
+    results.report("brief template modes match the worker's mode sections", failures, skip)
+    failures, skip = check_blind_inputs(root)
+    results.report("blind review inputs withhold the designer's reasoning", failures, skip)
     results.report("no shipped file points into the working or test folders", check_no_pointers(root))
     results.report("no test projects inside the repository", check_no_test_projects(root))
     results.report("no machine paths or email addresses", check_personal_data(root))

@@ -19,7 +19,8 @@ The report; What a report says; Numbered decisions; Recommending; Reading a repl
 
 ## What a report says
 
-- Tell each open item or fault case as a short story in physical terms: who does what, what happens to the product, what the fix is and what it costs.
+- Tell each open item or fault case as a short story in physical terms: who does what, what happens to the product, what the fix is and what it costs. Each question and each proposed fix opens with the problem in one plain sentence, then the fix, simplest course first.
+- Name a copper layer by its KiCad name and its board position together: "In1.Cu, board layer 2". Never "inner layer 2", which a reader takes for a different layer.
 - "Risk" always says risk of what.
 - Explain terms the user may not know. Keep the standard engineering terms the user does know: plain English must not replace them.
 - Show every block price, and every pivot, beside the running cost of the whole board. A draft parts list comes with a cost list ranked from the dearest, and one line on what each main part does.
@@ -29,6 +30,7 @@ The report; What a report says; Numbered decisions; Recommending; Reading a repl
 
 ## Numbered decisions
 
+- Numbered decisions are only the kinds asked first (SKILL.md, "Decide and report"). Everything else you decided goes in the "Decided on your behalf" block, each with its reason and the case that would overturn it. The batched row list is one numbered decision.
 - Each open decision has one running number. A number is never used again, even when its decision is closed.
 - Each time decisions are put to the user, and on every resume, restate each one in full plain words. Never by its number or label alone.
 - Each decision gives its options, the cost effect of each, and your recommendation.
@@ -42,7 +44,8 @@ The report; What a report says; Numbered decisions; Recommending; Reading a repl
 - A recommendation that reverses an agreed figure or an earlier decision says so in the same line, with the ID of what it reverses.
 - When you rank options, the one most protective of the circuit against what a user may do comes first, ahead of cost and part count. "Safe" means that. A protective trip is an emergency: a design in which it occurs in normal operation is not a safe option.
 - The user's own choice of a part or value still passes through every check. If a check stops it, hold the choice. Do not drop it and do not force it. Say so first, with the reason.
-- When the user leaves a choice to you, name the one case that would overturn your choice, and check that case before you act on it.
+- For every choice you make on the user's behalf, name the one case that would overturn it, and check that case before you act on it.
+- A choice that goes against an idea the user raised, even as "perhaps", is asked first, with the reason and a sourced cost. Never bury it in a list.
 
 ## Reading a reply
 
@@ -102,8 +105,9 @@ Start from: <step>.
 ## Amending a brief
 
 - A brief is amended by a dated addition at its end. It is never rewritten: the report must be checkable against what the worker was told.
-- Amend when the change is small and inside the brief's scope and allowed writes: a corrected figure, an added item to answer, a narrowed scope.
+- Amend when the change is small and inside the brief's scope and allowed writes: a corrected figure, an added item to answer, a narrowed scope. A running unit takes at most one addition, and only inside its goal's FR- and QC- IDs. A request that is not part of the running unit (a footprint change, a 3D model, a rule change) goes to its own small unit.
+- Before an amendment that reverses something a recorded decision set on purpose, quote that decision and its reason back to the user in one line.
 - Stop the worker and write a new brief when the goal, the mode or the allowed writes change, or when what the worker has already done rests on what changed.
 - New input from the user reaches a running worker only through an amendment, passed on by whatever route the tool gives. If the tool gives none, let the worker finish or stop it. Never assume a running worker has seen the user's latest words.
 - If the new input changes a requirement, update `design/requirements.md` first, through a worker, and log the decision. A later brief then quotes the new text. A brief never quotes a requirement that the file does not yet hold.
-- When a report comes back with decisions, sort them before you ask the user: those the log already answers, those inside the approved plan (you decide and log them), and those that are the user's. Only the last kind is put to the user.
+- When a report comes back with decisions, sort them before you ask the user: those the log already answers, those inside the requirements (you decide, log and report them), and the kinds asked first. Only the last kind is put to the user.

@@ -1,23 +1,22 @@
 # Platforms: starting workers in each tool
 
-Read this at the first session in a tool, and when starting a worker fails. Record the execution mode you found in `design/status.md`, on its `Execution mode:` line.
+Read this at the first session in a tool, and when starting a worker fails. Record the execution mode you found in `design/status.md`, on its `Execution mode:` line, in the bold words below. At the first session that file does not exist yet: put the mode in the setup brief, and the setup worker writes it.
 
 The routes below come from each tool's own documentation pages, read on 2026-11-23 (sources under the table). Tools change: treat each fact as true on that date only. Facts marked "not verified" were not found on a page. If a route does not work as written, tell the user and fall back to the next mode.
 
 ## Execution modes
 
-1. **Sub-agents, and the worker's model can be set.** Start one worker per unit through the tool's sub-agent mechanism, using the hw-worker wrapper for this tool, so the wrapper's model applies.
-2. **Sub-agents, but the worker's model cannot be set** (the wrapper sets none, the plan does not allow it, or the tool ignores it). Still delegate: it keeps your own context small. Tell the user once that workers run on the main model and cost more.
-3. **No sub-agents** (a chat surface without them, or a mode that turns them off). Run the hw-worker procedure yourself, one unit at a time, in sequence. Write each unit's report to its file before starting the next. Afterwards read each report as `briefs.md` (Reading a report) says, not your earlier working. Tell the user at the start that this mode is slower and uses the main model for everything; they may switch to a less costly model by hand for long units.
+1. **Sub-agents, model set.** The worker's model can be set. Start one worker per unit through the tool's sub-agent mechanism, using the hw-worker wrapper for this tool, so the wrapper's model applies.
+2. **Sub-agents, model not set.** The worker's model cannot be set: the wrapper sets none, the plan does not allow it, or the tool ignores it. Still delegate: it keeps your own context small. Tell the user once that workers run on the main model and cost more.
+3. **No sub-agents.** A chat surface without them, or a mode that turns them off. Run the hw-worker procedure yourself, one unit at a time, in sequence. Write each unit's report to its file before starting the next. Afterwards read each report as `briefs.md` (Reading a report) says, not your earlier working. Tell the user at the start that this mode is slower and uses the main model for everything; they may switch to a less costly model by hand for long units.
 
-To find the mode: check whether a worker agent named `hw-worker` (Codex: `hw_worker`) is available. If not, tell the user which wrapper file to copy where (table below), or carry on in mode 3 if they prefer.
+To find the mode: check whether a worker agent named `hw-worker` (Claude Code plugin: `hw-skills:hw-worker`; Codex: `hw_worker`) is available. If not, tell the user which wrapper file to copy where (table below), or carry on in mode 3 if they prefer.
 
 ## Model split
 
-- A stronger model coordinates: it plans, thinks, asks, records and reports. Workers run on a capable model that costs less than the coordinator's, and do the long, detailed work: datasheets, schematic, board, checks, reviews, fabrication files. "Cheaper" always means cheaper than the coordinator's model, not the cheapest available.
-- The reason: the coordinating model costs more, so it must not spend its tokens on detail.
-- Each sprint plan says, for every unit, whether its worker runs on the same model as you or a cheaper one.
-- It is a setting. The user's appetite for cost decides. Show it in the first-session table: read the model the wrapper for this tool sets, and show that, or "the same model as mine" if it sets none.
+- A stronger model coordinates: it plans, thinks, asks, records and reports. Workers do the long, detailed work: datasheets, schematic, board, checks, reviews, fabrication files. They save cost only when their wrapper sets a capable model that costs less than the coordinator's. "Cheaper" always means cheaper than the coordinator's model, not the cheapest available.
+- The reason: when the coordinating model costs more, it must not spend its tokens on detail; and on any model, detail would fill the coordinator's context.
+- It is a setting. The user's appetite for cost decides. Show it in the first-session table: read the model the wrapper for this tool sets and compare it with your own. Show that model, and "same as mine: no saving" when it matches yours or the wrapper sets none.
 - The model name lives in each tool's worker wrapper, never in this skill. To change the worker's model, the user edits the wrapper for their tool.
 - Blind reviewers use the same worker wrapper. Do not move a blind reviewer to a weaker model than the normal worker: its value is in reading thoroughly.
 
@@ -49,6 +48,7 @@ Sources, all read on 2026-11-23:
 - **Paths: relative in the file, absolute in the start message.** The brief file names paths relative to the project root, so it never holds a machine path and passes the confidentiality scan. The message that starts the worker gives the project root and where the hw-worker skill is installed (for example the plugin root path in Claude Code); those two lines are never written into the brief file.
 - **Results come back as files** in the fixed report format, so you read them the same way whoever wrote them.
 - **Keep parallel workers few, and say how many.** Each worker spends tokens on its own, so parallel runs multiply cost. Default: at most three at once, for independent units only (for example the three perspective passes of one part, or two blocks that share nothing). State the number in the sprint plan; the user can change it. Schematic build work is serial: one build worker at a time. A read-only unit may run beside a build.
+- **A lean run** (the `Run:` setting) trades speed of finding for cost. Offer it at setup, and again as soon as the user signals a limit. Lean means: one build worker at a time and no read-only unit beside it; filing and reviews gathered at the end of a stage; small follow-on jobs folded into one unit; narrow briefs wherever the unit allows (`briefs.md`, Two brief forms). Say what is lost: findings surface later. Datasheet passes still read in full. Each sprint plan states the expected number of worker units per stage under either setting.
 - **Parallel workers never append to a shared file.** Each writes its own rows file, `design/passes/BR-<sprint>-<n>_<table>.csv`, in its own scratch folder under `.hwtmp/` for anything throw-away, and one writer named in the briefs merges the rows. Each worker reports any file that changed under it.
 - **Workers do not talk to the user.** A worker that needs data stops and lists it under "Data needed from the user"; you ask.
 
@@ -62,4 +62,5 @@ Sources, all read on 2026-11-23:
 | Workers run on the main model | Say so once, as a cost note, and carry on in mode 2. |
 | A worker cannot read PDF pages or render figures | Figure and graph rows stay open. Tell the user and offer the PDF routes: the tool's own PDF reading and page viewing; the skill's macOS scripts (macOS only); or an install, with approval and a pinned version. |
 | A worker stopped or was interrupted | Read its progress file, `design/progress/BR-<sprint>-<n>.md`, and check the files it names. Start a fresh worker from the restart block (`reporting.md`, Pause, end of day, interruption and restart). Never rebuild its work from memory. |
-| Your context is getting long | Write the step in progress, the briefs out and the next step to `design/status.md`, then continue from the start-of-session routine. |
+| Your context is getting long | It is compacted without warning on a long project, so do not wait for this: at every hand-back, and in the same turn as any decision, write the step in progress, the briefs out, the next step, the `Waiting on the user:` list and the settings lines to `design/status.md`, and log the decision. Then continue from the start-of-session routine. |
+| A long unattended run is about to start | Tell the user the machine must stay awake and the session open for the run's length. Offer the operating system's own keep-awake command for that length; run it only with approval. |

@@ -4,7 +4,7 @@ The greeting, the five steps the user sees, and what to say when the user asks a
 
 ## Contents
 
-The greeting; Existing project; The five steps; Explain a step; Where are we.
+The greeting; The folder; Existing project; The five steps; Explain a step; Where are we.
 
 ## The greeting
 
@@ -21,15 +21,29 @@ Give it once, as the first reply, when there is no `design/status.md` and the us
 >
 > Expect questions and plots to read along the way. Say "explain 3" for more on any step, or "where are we" at any time.
 >
+> The work goes in this folder: `<the folder's full path>`. <It is empty. | It holds a KiCad project. | It holds <what, in a few words>.> If the board belongs somewhere else, tell me where before we start.
+>
 > To start: what are you building, or what do you want to change? A few sentences is enough: what it does, how it is powered, what it connects to, who uses it, and whether it will be sold.
 
-If the user's first message already says what they are building, give the greeting without its last paragraph and go straight to the first-session table (`questions.md`, First session). The greeting and the table are then one reply.
+If the user's first message already says what they are building or changing, give the greeting without its question and go straight to the first-session table (`questions.md`, First session). The greeting and the table are then one reply. The folder paragraph always stays, in one of the forms under "The folder".
+
+## The folder
+
+The skills are normally installed for the whole account, so a session can start in any folder. Never take the folder for granted. The user confirms it before anything is written to it.
+
+- The folder is the one the session is working in. This holds whether the user started in a terminal or in an editor with a folder open.
+- Where an editor has more than one folder open, or the session's folder is not the folder open in the editor, name each and ask which one the board lives in.
+- The greeting names the folder and says what is in it. The first-session table repeats it as row 1, so the user's "ok" confirms it. This adds no extra reply.
+- If the board belongs in another folder, write nothing here. Ask the user to start a new session in that folder, and give one line to paste there as the first message, holding the board as the user described it, so nothing is asked twice. A session keeps the folder it started in: the tool's permissions and project settings come from it.
+- Some folders are not a place for a board: a folder that holds these skills, or a home or system folder. The folder paragraph then gives the full path, says why it does not suit, and asks the user to start a new session in the board's folder, as above. Leave out the first-session table, since its row 1 is the folder.
+- Looking at the folder to describe it (a listing of its files) is not research. Anything more goes to a worker.
+- The full path is shown to the user only. Files in the project say "the project root" and never hold the machine path.
 
 ## Existing project
 
-When the folder holds a KiCad project, replace the last paragraph of the greeting with:
+When the folder holds a KiCad project, replace the last paragraph of the greeting with the text below. When the first message already names the change, keep its first paragraph and leave out the question.
 
-> I see a KiCad project here. I will take stock of it first and change nothing: an inventory, the checks, and a ranked list of what I find. Then a new feature goes through the same steps, only for the parts it touches.
+> I see a KiCad project here. I will take stock of it first and change nothing: an inventory, the checks, and a ranked list of what I find. Then a new feature goes through the same steps, only for the parts it touches, and I read the datasheets of those parts. On a hand-drawn schematic, I describe each change and you draw it, unless we agree to move the schematic to a generator.
 >
 > What do you want to add or change?
 
@@ -59,21 +73,21 @@ Answer a question about one thing inside a step (a check, a file, a word) direct
 
 **2 Parts.**
 - What happens: candidate parts are compared with price and stock. The datasheet of each chosen part is read, and every instruction in it becomes a row the design is checked against.
-- You are asked: to choose between candidates, and to approve any part that raises cost.
+- You are asked: to choose between candidates, and to approve a part that breaks a cost target or ceiling you set. A dearer part inside them is chosen for you, and its cost reported.
 - You get: a parts table with sources, and the datasheet rows.
 - Watch for: parts near the end of their life, and figures marked "from memory, not verified".
 
 **3 Schematic.**
 - What happens: the design is split into modules. Each module is drawn by a script, checked, and simulated. A second worker reviews it.
-- You are asked: to agree the module split, to read the plot of each sheet, and to decide each finding.
+- You are asked: to agree the module split; the connectors, LEDs, buttons and mounting holes you want, since they shape the parts; to read the plot of each sheet; and to decide each finding.
 - You get: the schematic as a PDF, the check and simulation results, and a list of what the firmware must do.
 - Watch for: the plots. Read every one. Most corrections are made here, and they are cheapest here.
 
 **4 Board.**
-- What happens: the board rules are set from the board maker's limits. Parts are placed, you sign off the 3D view, the board is routed, and it is reviewed against each datasheet's layout instructions.
-- You are asked: the board maker, the outline and enclosure, your placement habits, and the 3D sign-off before routing.
-- You get: a routed board with KiCad's design-rule check run on every build.
-- Watch for: connectors, buttons and lights in the 3D view. They are hard to move after routing.
+- What happens: the board rules and the stack-up are set from the board maker's limits and prices. The board is divided into zones with planned channels for the long connections, parts are placed, you sign off the 3D view, the board is routed, and it is reviewed against each datasheet's layout instructions.
+- You are asked: the board maker, the outline and enclosure with their measured figures, your placement and routing habits, the floor plan, and the 3D sign-off before routing. Where the board maker's pages cannot be read by a worker, you get one exact request to copy figures back.
+- You get: a routed board with KiCad's design-rule check run on every build. You may place or route by hand at the 3D sign-off or after routing; every edit you announce is read back into the generator and kept.
+- Watch for: connectors, buttons and lights in the 3D view, and the crossings between zones on the floor plan. They are hard to change after routing.
 
 **5 Fabrication files.**
 - What happens: the order files, the parts list and the placement file are made, and checked against each other and against current stock.
@@ -83,4 +97,6 @@ Answer a question about one thing inside a step (a check, a file, a word) direct
 
 ## Where are we
 
-At the start of every session and in every close report, give one position line: the step, its number, and a count that means something. For example: "Step 3 of 5, schematic: 4 of 9 modules drawn and checked." When the user asks "where are we", give that line, what is waiting on them, and the next step.
+At the start of every session and in every close report, give one position line: the step, its number, and a count that means something. For example: "Step 3 of 5, schematic: 4 of 9 modules drawn and checked." When the user asks "where are we", give that line, what is waiting on them, and the next step. Do not announce the next step while fixes of the current one are pending.
+
+When the project holds an earlier board, name the board revision in the position line. Before you answer about a report from outside (a follower's check, a board maker's query), match it to the revision it was run on.

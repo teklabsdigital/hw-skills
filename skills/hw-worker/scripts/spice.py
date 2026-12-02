@@ -9,9 +9,13 @@ procedure is in references/simulation.md; the table forms are in references/proj
         Find and load the library, run small circuits whose answers are known by hand, and fail if
         the simulator disagrees. Says plainly when the library is not found.
 
-    python3 spice.py netlist <module> [--ground NET]
+    python3 spice.py netlist <module> [--ground NET] [--parts "R1;R2;U3"]
         Write sim/<module>/<module>.cir from the netlist the build exported and design/sim-models.csv.
         Stops on a part with no row in the model table. R, C and L parts with a plain value need no row.
+        The parts are those on the module's sheet (its row in design/modules.csv). --parts names them
+        instead; a module drawn as a frame on a shared sheet (sheet "frame:<title>") needs it, since the
+        netlist does not say which frame a part is in. The list is kept in the file's "* parts:" line,
+        and run builds the circuit again from it.
 
     python3 spice.py model-check [--mpn MPN --points FILE]
         Check every row of design/sim-models.csv: the file is under sim/models/, its sha256 matches,
@@ -550,16 +554,26 @@ def read_module_netlist(path):
     return comps, nets
 
 
+FRAME_PREFIX = "frame:"      # modules.csv sheet "frame:<title>": a module drawn as a frame on a shared sheet
+
+
 def module_sheet(root, module):
-    """The sheet file design/modules.csv gives for the module, or "" when there is no such row."""
+    """The sheet file design/modules.csv gives for the module, or "" when there is no such row. A module
+    drawn as a frame gives its "frame:<title>" value whole."""
     path = os.path.join(root, "design", "modules.csv")
     if not os.path.isfile(path):
         return ""
     with open(path, newline="", encoding="utf-8") as fh:
         for r in csv.DictReader(fh):
             if (r.get("module") or "").strip() == module:
-                return os.path.basename((r.get("sheet") or "").strip())
+                sheet = (r.get("sheet") or "").strip()
+                return sheet if sheet.lower().startswith(FRAME_PREFIX) else os.path.basename(sheet)
     return ""
+
+
+def split_parts(text):
+    """The designators of --parts: "R1;R2", "R1,R2" or "R1 R2"."""
+    return [x for x in re.split(r"[;,\s]+", text or "") if x]
 
 
 def node_name(net):
@@ -570,15 +584,26 @@ def rel_path(root, path):
     return os.path.relpath(path, root).replace(os.sep, "/")
 
 
-def build_circuit(root, net_path, module, ground="GND"):
-    """(lines of the circuit file, notes to print). Raises SpiceError."""
+def build_circuit(root, net_path, module, ground="GND", parts=None):
+    """(lines of the circuit file, notes to print). parts: the module's designators, named by hand (a
+    module drawn as a frame on a shared sheet, or a part of a sheet); else the parts on the module's
+    sheet. Raises SpiceError."""
     if not os.path.isfile(net_path):
         raise SpiceError("netlist %s is not there; export it with the build first" % rel_path(root, net_path))
     comps, nets = read_module_netlist(net_path)
     sheet = module_sheet(root, module)
-    mine = sorted((ref for ref, c in comps.items()
-                   if (sheet and os.path.basename(c["sheetfile"]) == sheet)
-                   or (not sheet and c["sheetname"].lower() == module.lower())), key=hwcommon.ref_key)
+    if parts:
+        unknown = [r for r in parts if r not in comps]
+        if unknown:
+            raise SpiceError("--parts names %s, not in %s" % (", ".join(unknown), rel_path(root, net_path)))
+        mine = sorted(set(parts), key=hwcommon.ref_key)
+    elif sheet.lower().startswith(FRAME_PREFIX):
+        raise SpiceError("module %s is drawn as %s on a shared sheet, and the netlist does not say which frame "
+                         "a part is in: name its parts with --parts \"R1;R2;...\"" % (module, sheet))
+    else:
+        mine = sorted((ref for ref, c in comps.items()
+                       if (sheet and os.path.basename(c["sheetfile"]) == sheet)
+                       or (not sheet and c["sheetname"].lower() == module.lower())), key=hwcommon.ref_key)
     if not mine:
         raise SpiceError("no part of %s is on the sheet of module %s (%s)" % (
             rel_path(root, net_path), module,
@@ -652,8 +677,11 @@ def build_circuit(root, net_path, module, ground="GND"):
     out = ["* %s: circuit file written by spice.py netlist. Never edit it by hand; generate it again." % module,
            "* netlist: %s sha256 %s" % (rel_path(root, net_path), sha256_text_file(net_path)),
            "* model table: %s sha256 %s" % (MODEL_TABLE, sha256_text_file(os.path.join(root, *MODEL_TABLE.split("/")))),
-           "* ground: %s" % ground,
-           "* edge nodes (nets that join parts on other sheets): %s" % (" ".join(edge) or "none")]
+           "* ground: %s" % ground]
+    if parts:
+        out.append("* parts: %s" % " ".join(mine))
+    out.append("* edge nodes (nets that join parts %s): %s" % ("outside these parts" if parts else "on other sheets",
+                                                              " ".join(edge) or "none"))
     out += ["* note: %s" % n for n in notes]
     out += elements
     for name, lines in sorted(used_files):
@@ -976,7 +1004,7 @@ def cmd_netlist(a):
     paths = project(a)
     root = paths["root"]
     check_module_name(a.module)
-    lines, notes = build_circuit(root, net_file(a, paths), a.module, a.ground)
+    lines, notes = build_circuit(root, net_file(a, paths), a.module, a.ground, split_parts(a.parts))
     out = circuit_path(root, a.module)
     write_lines(out, lines)
     for n in notes:
@@ -1037,7 +1065,8 @@ def cmd_run(a):
         raise SpiceError("%s is not there; write it with: spice.py netlist %s" % (cir_label, a.module))
     have = read_lines(cir)
     ground = next((x.split(":", 1)[1].strip() for x in have if x.startswith("* ground:")), "GND")
-    now, _notes = build_circuit(root, net_file(a, paths), a.module, ground)
+    parts = next((split_parts(x.split(":", 1)[1]) for x in have if x.startswith("* parts:")), None)
+    now, _notes = build_circuit(root, net_file(a, paths), a.module, ground, parts)
     if have != now:
         k = next((i for i, (x, y) in enumerate(zip(have, now)) if x != y), min(len(have), len(now)))
         raise SpiceError("%s is not what spice.py netlist writes now (first difference on line %d). It was edited "
@@ -1095,6 +1124,8 @@ def main(argv=None):
     p = sub.add_parser("netlist", parents=[common], help="write sim/<module>/<module>.cir")
     p.add_argument("module")
     p.add_argument("--ground", default="GND", help="the net that becomes node 0 (default GND)")
+    p.add_argument("--parts", help="the module's designators, \"R1;R2;U3\", instead of the parts on its sheet "
+                                   "(needed for a module drawn as a frame on a shared sheet)")
     p = sub.add_parser("model-check", parents=[common], help="check the model table and the model files")
     p.add_argument("--mpn", help="also run this one model alone at the points in --points")
     p.add_argument("--points", help="a file with the columns of scenarios.csv")

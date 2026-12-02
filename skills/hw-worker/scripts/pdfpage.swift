@@ -1,6 +1,6 @@
 // Copyright 2026 Teklabs Digital (hw-skills)
 // SPDX-License-Identifier: Apache-2.0
-// Render PDF pages to PNG. macOS only (PDFKit and AppKit).
+// Render PDF pages to PNG, turned as the page's /Rotate says. macOS only (PDFKit and AppKit).
 //   swift pdfpage.swift in.pdf <page (1-based)> out.png [scale]   one page
 //   swift pdfpage.swift in.pdf all <prefix> [scale]               every page, as <prefix>_p<page>.png;
 //                                                                 a file already there is left as it is
@@ -14,9 +14,14 @@ func usage() -> Never {
     exit(1)
 }
 
+// A page with /Rotate 90 or 270 is drawn as a reader shows it: width and height swap, and the page's
+// own drawing transform turns the content.
 func render(_ page: PDFPage, _ scale: CGFloat, _ out: String) throws {
     let box = page.bounds(for: .mediaBox)
-    let w = Int(box.width * scale), h = Int(box.height * scale)
+    let turn = ((page.rotation % 360) + 360) % 360
+    let bw = turn == 90 || turn == 270 ? box.height : box.width
+    let bh = turn == 90 || turn == 270 ? box.width : box.height
+    let w = Int(bw * scale), h = Int(bh * scale)
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8,
                                samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
@@ -25,7 +30,13 @@ func render(_ page: PDFPage, _ scale: CGFloat, _ out: String) throws {
     ctx.cgContext.setFillColor(NSColor.white.cgColor)
     ctx.cgContext.fill(CGRect(x: 0, y: 0, width: w, height: h))
     ctx.cgContext.scaleBy(x: scale, y: scale)
-    page.draw(with: .mediaBox, to: ctx.cgContext)
+    if let ref = page.pageRef {
+        ctx.cgContext.concatenate(ref.getDrawingTransform(.mediaBox, rect: CGRect(x: 0, y: 0, width: bw, height: bh),
+                                                          rotate: 0, preserveAspectRatio: true))
+        ctx.cgContext.drawPDFPage(ref)
+    } else {
+        page.draw(with: .mediaBox, to: ctx.cgContext)
+    }
     ctx.flushGraphics()
     try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))
     print("wrote", out, w, h)

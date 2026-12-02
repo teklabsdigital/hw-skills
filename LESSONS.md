@@ -8,7 +8,7 @@ This release covers the work up to the schematic and its simulation. Lessons fro
 
 The skills are work in progress and are being refined. Feedback and improvements are welcome as pull requests.
 
-Lessons are numbered HL-01 onward.
+Lessons are numbered HL-01 onward, in the order they were found, and grouped by topic, so numbers within a section are not always in sequence.
 
 ## Rails and power symbols
 
@@ -153,7 +153,8 @@ Where: `skills/hw-worker/references/schematic.md` (Calculations and simulation; 
 ## Simulation
 
 **HL-32 Simulate with the simulator KiCad ships, check the engine on known answers, and prove the set-up on one module before the others start.**
-A simulator that needs an install waits on approval, so simulation is skipped. A fault in the set-up otherwise costs every module at once.Where: `skills/hw-worker/references/simulation.md` (Nothing to install; Set-up proven first; Engine check); `skills/hw-worker/scripts/spice.py`.
+A simulator that needs an install waits on approval, so simulation is skipped. A fault in the set-up otherwise costs every module at once.
+Where: `skills/hw-worker/references/simulation.md` (Nothing to install; Set-up proven first; Engine check); `skills/hw-worker/scripts/spice.py`.
 
 **HL-33 Generate the circuit file from the exported netlist, and never type or edit it.**
 A circuit typed by hand is a different circuit. The run generates the file again first and stops if it differs, so a stale file is never simulated.
@@ -274,6 +275,10 @@ Where: `skills/hw-worker/references/tooling.md` (Install policy); `skills/hw-wor
 **HL-60 Ask once whether third-party documents are committed, and keep reports free of machine paths and user names.**
 Some documents may not be copied. A path in a report shows who worked on the project and where.
 Where: `skills/hw-worker/references/repository.md` (Layout, Third-party documents); `skills/hw-worker/SKILL.md` (6 Report); `skills/hw-worker/references/checklist-repository.md` (PB-12).
+
+**HL-69 Name the folder the work goes in at the first reply, and write nothing until the user has confirmed it.**
+The skills are installed for the whole account, so a session can start in any folder: the skills' own repository, a home folder, or the wrong one of several folders open in an editor. A project set up there has to be moved by hand.
+Where: `skills/hw-coordinator/references/process.md` (The greeting, The folder); `skills/hw-coordinator/references/questions.md` (First session); `skills/hw-coordinator/SKILL.md` (First session).
 
 ## Scripts and checks
 

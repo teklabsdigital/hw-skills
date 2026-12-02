@@ -23,8 +23,8 @@ The standard method: the schematic is written by a generator script in the proje
 
 ## Sheets
 
-- The schematic is hierarchical, in KiCad's own form. Each module in `design/modules.csv` is one sub-sheet, and each sub-sheet is one module. The top sheet shows the modules as boxes joined by nets. The module definitions are written at the logical design stage (`design/modules.md` and its tables; forms in `references/project-files.md`). A small board may be one sheet if the user says so.
-- The standard layout is one top sheet of boxes and one generator file per module. Each module file gives the module's name, its sheet file, the position of its box, its edge pins and its draw function. A rail is never an edge pin.
+- The sheet style is the user's, on the `Habits:` line of `design/status.md`, asked before the logical design with a proposal sized to the design: a hierarchy in KiCad's own form for a large design, or one circuit sheet with a titled functional frame per module for a simple one. An adopted single-sheet project stays single-sheet unless the user asks. The module definitions are written at the logical design stage (`design/modules.md` and its tables; forms in `references/project-files.md`), and each module maps to one sub-sheet or one frame.
+- In a hierarchy, each module in `design/modules.csv` is one sub-sheet, and each sub-sheet is one module. The top sheet shows the modules as boxes joined by nets. The standard layout is one top sheet of boxes and one generator file per module. Each module file gives the module's name, its sheet file, the position of its box, its edge pins and its draw function. A rail is never an edge pin.
 - On the top sheet the main power path between the boxes is drawn as wires, with each net name visible, so a reader can follow the power. How the other nets between boxes are shown (wires or labels) is the user's choice; the coordinator asks.
 - Draw in the order `design/modules.md` gives. The top sheet comes first, so the sheet pins are fixed. Then the power path, the safety path, the supplies, the inputs, measurement, and the user's controls and indicators. The processor sheet comes last, so its pins are assigned once.
 - Check the skeleton before any part is drawn. KiCad's exported netlist leaves out a net with no part pin, so an empty hierarchy cannot be checked from it. `sch_check.py modules --probe` makes a throw-away build with one test point on every hierarchical label, and checks that each top-level net reaches the modules `design/module-nets.csv` lists for it. It then cuts one net in the copy and must fail on it, so the check is shown to catch a fault. The probe copy is built in `.hwtmp/` and removed.
@@ -48,7 +48,7 @@ Placement and text:
 
 - a titled frame around each functional block on a sheet (by eye);
 - signal flow left to right, supplies at the top, ground at the bottom. Supply symbols point up and ground symbols point down (by eye);
-- the blocks on a sheet are centred on the page and aligned on one another. The drawing does not start from the top-left corner (by eye; the centring helper in `schlib.py` places it);
+- the blocks on a sheet are spread over the whole drawing area, centred on the page and aligned on one another, as the user's page-balance habit says. The drawing does not start from the top-left corner or bunch in one part of the page (by eye; the centring helper in `schlib.py` places it);
 - a two-pin part drawn between two rails or two nodes sits midway between them (by eye; the midway helper in `schlib.py` places it);
 - reference, value and label text sits beside its part, aligned, and never over other text, a wire or the frame. This is a rule the drawing must meet. `sch_check.py overlap` reports text that overlaps and the build needs none; alignment and position are by eye;
 - decoupling capacitors drawn beside the supply pin they serve, pull resistors beside the pin they pull (by eye).
@@ -57,6 +57,7 @@ Circuit defaults:
 
 - every button or switch read by a processor has a small debounce capacitor at the switch. Debounce is never left to firmware alone. The value comes from a calculation in `design/calcs/` against the input's thresholds and the switch's contact rating, with the margin stated (EL-48);
 - the ordinary parts of a standard small circuit are drawn without a figure to justify each one. Leaving one out is the user's decision, and is reported as one (`references/review.md`, Basics review);
+- pull resistor values and the way enable, shutdown and standby pins are driven follow the user's habits on the `Habits:` line (a controller pin with a resistor that holds a safe state before it runs, or a tie). A value the datasheet stipulates, or a worked reason for a stiffer one, wins; where standing current matters, use the lowest-current value allowed. A habit is never a skill default: with none recorded, ask;
 - every not-fitted or optional part marked as such, with its reason;
 - every unused pin handled as its datasheet says (tie, pull or leave open), with a no-connect mark where it is left open (`sch_check.py unused`);
 - every sheet carries its sheet comments (below).
@@ -65,7 +66,7 @@ Circuit defaults:
 
 - Every symbol has a footprint that exists in the KiCad libraries or the project library. A missing footprint is a violation, or a waiver (DC-); never "will add later". An earlier board reached layout with footprints on 7 of 47 parts.
 - The footprint matches the package of the exact MPN (`design/parts.csv` `package`), checked against the package drawing in the physical pass.
-- Every footprint has a 3D model that exists on disk, or a waiver.
+- Every footprint has a 3D model that exists on disk, or a waiver. Check the model path when the footprint is chosen, not at the 3D sign-off: some stock footprints name a model file the installed KiCad does not ship. Map a missing one to a named stock stand-in of the same outline, in a table in the generator (footprint, model, reason).
 - Library pinning: symbols, footprints and models the project uses are copied into the project library, with the KiCad library version recorded, so a library update cannot change the board.
 - Optional footprints for tuning (snubber, filter, series resistors, a second capacitor) come from datasheet optional parts and reviewer remarks; each is a recorded choice.
 
@@ -73,14 +74,14 @@ Circuit defaults:
 
 1. Look for the maker's own symbol, footprint and 3D model first, then a distributor's or library service's download. Record the source, the date and the licence terms in `datasheets/README.md` (publishing may depend on them, PB-01).
 2. A downloaded part is not trusted. Check it as if you made it (steps 4 and 5).
-3. Otherwise make it in the project library: the symbol from the datasheet pin table (pin numbers and names exactly as in `design/pins.csv`); the footprint from the datasheet's recommended land pattern, or from the package drawing by the method the datasheet or the library's own conventions name; the 3D model from a library model of the same package outline, or a simple block of the drawing's maximum height.
-4. Check the footprint against the datasheet's drawing, dimension by dimension: pad size and pitch, pin 1, top or bottom view, the exposed pad and its paste, courtyard and silkscreen outline. Write a short script that reads the footprint file and prints each dimension beside the drawing's value, so the check can fail.
+3. Otherwise make it in the project library: the symbol from the datasheet pin table (pin numbers and names exactly as in `design/pins.csv`); the footprint by adapting the nearest library footprint (preferred: name each difference with the maker's figure), from the maker's land-pattern table or reference-design shapes, or from the package drawing by the method the datasheet or the library's own conventions name; the 3D model from a library model of the same package outline, or a simple block of the drawing's maximum height. The footprint helpers in `pcblib.py` keep the stock library's own rules for courtyard, silkscreen and text, and print every dimension beside the drawing's. Footprints are written by a footprint stage before the board exists, so the schematic can point at them and ERC does not fail on a footprint not made yet.
+4. Check the footprint against the datasheet's drawing, dimension by dimension, when it is made: pad size and pitch, pin 1, top or bottom view, the exposed pad and its paste, courtyard and silkscreen outline. The maker's land pattern may differ from the library footprint of the same package. Use a script that reads the footprint file and prints each dimension beside the drawing's value, so the check can fail.
 5. Check the 3D model's height, offset and rotation against the drawing (`model_checked` in `design/parts.csv`).
 6. Anything not checked by a script goes under "Not verified", marked "by hand, not a script".
 
 ## ERC and netlist
 
-1. Run ERC through `build.py` (or `kicad-cli sch erc --severity-all`). Expected: 0 violations. Any violation is fixed or waived by a decision (DC-), and the waiver is passed to the build. A violation that waits on a sheet not yet drawn is not waived: record a decision and list it under "Expected ERC items" in `design/status.md` (`project-files.md`). The build then stops only on a violation that is not listed, or a listed one that is gone, and still exports the netlist. An expected item names the violation's text and one of its items, such as a pin of a part. The number of a power symbol or power flag reference is ignored, because KiCad does not name the same power symbol in every run: write `#PWR` or `#FLG`.
+1. Run ERC through `build.py` (or `kicad-cli sch erc --severity-all`). Expected: 0 violations. Any violation is fixed, or waived by a decision (DC-) passed as `--waive DC-nnn`. That waiver passes ERC for that build run only. `fab.py` runs ERC again and accepts only the items on the `Expected ERC items` list; every other ERC item must be fixed before the order files are made. Say so when you offer the waiver. A violation that waits on a sheet not yet drawn is not waived: record a decision and list it under "Expected ERC items" in `design/status.md` (`project-files.md`). The build then stops only on a violation that is not listed, or a listed one that is gone, and still exports the netlist. An expected item names the violation's text and one of its items, such as a pin of a part. The number of a power symbol or power flag reference is ignored, because KiCad does not name the same power symbol in every run: write `#PWR` or `#FLG`.
 2. Never lower an ERC severity or add an exclusion without a decision. `table_check.py suppress` reports lowered severities and exclusions with no decision.
 3. Export the netlist with `python3 hwskills/build.py netlist`, which strips the machine path and export time. Do not commit a raw `kicad-cli` netlist.
 4. Read back every net you changed, with all its pins, from the exported netlist. Compare each with the intent and put the list in the report.
@@ -176,7 +177,7 @@ The comments are generated with the sheet. Their values come from the same calcu
 
 ## Notes pages
 
-Notes pages are whole text sheets. The firmware page is one the schematic always closes with: a text sheet inside the schematic that lists the work the hardware leaves to firmware, generated from `design/firmware.md`. The collection procedure and the page are in `references/firmware-instructions.md`. Other notes pages (overview, quality report) are made if the user wants them.
+Notes pages are whole text sheets. The firmware page is one the schematic always closes with: a text sheet inside the schematic that lists the work the hardware leaves to firmware, generated from `firmware/instructions.md`. The collection procedure and the page are in `references/firmware-instructions.md`. Other notes pages (overview, quality report) are made if the user wants them.
 
 For every notes page:
 
@@ -194,19 +195,19 @@ At the schematic stage, find the hardware-set security and boot features of each
 - one-time fuses or option bytes;
 - boot-mode and strapping pins, their sampled state at reset, and what drives them.
 
-Each feature the design uses is a row and a pin-table entry. Every irreversible step (a fuse burn, a permanent lock) is flagged in the report and recorded as a decision. Firmware-side settings go in the firmware instructions, `design/firmware.md` (`references/firmware-instructions.md`).
+Each feature the design uses is a row and a pin-table entry. Every irreversible step (a fuse burn, a permanent lock) is flagged in the report and recorded as a decision. Firmware-side settings go in the firmware instructions, `firmware/instructions.md` (`references/firmware-instructions.md`): list them in your report, and the firmware collector, that file's one writer, records them.
 
-Never settle a hardware question by writing "firmware will handle it". Moving a duty to firmware is a decision made with the user: propose it, and record it in `design/firmware.md` as decided or not decided. Flag any "must" line that is the only guard of a hardware start-up condition.
+Never settle a hardware question by writing "firmware will handle it". Moving a duty to firmware is a decision made with the user: propose it, and list it in your report as decided or not decided, for the firmware collector. Flag any "must" line that is the only guard of a hardware start-up condition.
 
 ## Visual check
 
 The visual check is required before a sheet is reported. It is for drawing style and readability, not correctness. It is never evidence that the circuit is right, and it never replaces a script (WR-02).
 
 1. Export the whole schematic as a PDF (`kicad-cli sch export pdf`), then render each page to an image. Do not use square thumbnails; they cut wide sheets.
-2. Look at every sheet you changed. Check it against each rule under Conventions that is marked "by eye", one by one. Also look for labels not aligned with their wires or pins, text outside frames, crowded areas and wires through labels. `sch_check.py overlap` covers text overlap only.
+2. Run `sch_check.py overlap` first, and give its output: text that crosses a frame or other text is found by the script, not by eye. Then look at every sheet you changed. Check it against each rule under Conventions that is marked "by eye", one by one. Also look for labels not aligned with their wires or pins, crowded areas, empty areas the blocks could use, and wires through labels.
 3. Give the result in the report: each sheet looked at, the image file, and each rule as met or not met. Mark it "by eye, not a script".
 4. Fix what the brief covers; list the rest as findings. The user cares about label alignment.
 
 ## Done
 
-No lock file found before each build; ERC 0 violations or each waived; every changed net read back; every part with a footprint, a 3D model (or waiver), four sourcing fields and its datasheet link; every scripted check run after the last edit, `rails`, `modules`, `chosen`, `fields` and `overlap` among them, and its review lists closed with reasons in `design/net-review.csv`; worst-case scripts run; each module simulated, or the user's decision not to recorded; user-journey walk-through done; every sheet with its sheet comments, generated from the calculations; every sheet you changed looked at as a plot, with the result per style rule in the report; firmware duties from your sheets passed to `design/firmware.md`; every DS- row for the parts in scope has a schematic result; each difference from the typical-application list (written at the parts stage) has its reason; for each carried grounding or layout row, a note whether the schematic must provide anything (its own net, a net tie, a sense connection, a footprint), and if so it is a schematic row as well, proposed to the user as one list; pin rows not yet confirmed listed by designator; the diff explained.
+No lock file found before each build; ERC 0 violations, or each listed as an expected item, or waived for this build run only (ERC and netlist, step 1); every changed net read back; every part with a footprint, a 3D model (or waiver), four sourcing fields and its datasheet link; every scripted check run after the last edit, `rails`, `modules`, `chosen`, `fields` and `overlap` among them, and its review lists closed with reasons in `design/net-review.csv`; worst-case scripts run; each module simulated, or the user's decision not to recorded; user-journey walk-through done; every sheet with its sheet comments, generated from the calculations; every sheet you changed looked at as a plot, with the result per style rule in the report; firmware duties from your sheets listed in your report for the firmware collector; every DS- row for the parts in scope has a schematic result; each difference from the typical-application list (written at the parts stage) has its reason; for each carried grounding or layout row, a note whether the schematic must provide anything (its own net, a net tie, a sense connection, a footprint), and if so it is a schematic row as well, proposed to the user as one list; pin rows not yet confirmed listed by designator; the diff explained.

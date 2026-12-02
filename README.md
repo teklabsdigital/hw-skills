@@ -1,6 +1,6 @@
 # hw-skills
 
-Two AI skills for electronics circuit board design in KiCad. Requirements, parts selection, schematic design, spice, pub autoroute (Gridrouter), fabrication files.
+Two AI skills for electronics circuit board design in KiCad: requirements, parts selection, schematic design, SPICE simulation, PCB layout with autorouting (Gridrouter), and fabrication files.
 
 ## Install
 
@@ -33,7 +33,7 @@ Plan to read every plot and answer many questions. The checkpoints are where you
 
 ## Where the skills come from
 
-The skills come from two real projects and one grid router (https://github.com/teklabsdigital/hw-gridrouter; no tagged release yet, so pin an exact commit).
+The skills come from two real projects and one grid router (https://github.com/teklabsdigital/hw-gridrouter; a project pins a tagged release where one exists, else an exact commit, and may use your own checkout of it beside the project).
 
 **The first board** is a Bluetooth OBD-II dongle for a vehicle's CAN bus (https://github.com/teklabsdigital/hw-obd2-dongle). It is a reasonably complex design: a 100 V buck converter, vehicle supply protection, a radio module and a CAN FD bus, with 84 parts on a 4-layer board of 50 x 36 mm. An AI drew the schematic, placed and routed the board, and wrote the fabrication and assembly files for JLCPCB, all by script, with an engineer directing. The design-rule check is clean. Its repository holds the scripts, the KiCad files, the fabrication files and a written evaluation of what the AI did well and poorly.
 
@@ -61,9 +61,9 @@ The skills come from two real projects and one grid router (https://github.com/t
 
 You say what you want, and the AI makes the changes to the schematic and the board. Normally a worker edits a generator script and rebuilds, so every change shows up in a diff.
 
-You can also edit in KiCad yourself, or bring an existing KiCad project.
+You can also place or route parts in KiCad yourself. The skills hand you the board, then read every change you made back into the generator and prove the rebuild matches, so nothing reverts at the next build; the router keeps routing the rest. Or bring an existing KiCad project.
 
-The skills copy their scripts into a `hwskills/` folder of the project, and never write over a file the project already has. In a project that has its own generator scripts or build, the skills keep their hands off its files and run board checks on a copy.
+The skills copy their scripts into a `hwskills/` folder of the project, and never write over a design file the project already has. The exports are the exception: the netlist and the BOM are written beside the KiCad files and replace a file of the same name. In a project that has its own generator scripts or build, the skills keep their hands off its files and run board checks on a copy.
 
 ## Install details
 

@@ -28,7 +28,10 @@ import shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 SKILL_SCRIPTS = os.path.join(REPO, "skills", "hw-worker", "scripts")
-COPIED = ("hwcommon.py", "kicad_env.py", "project_settings.py", "kicad_pro_defaults.json", "fab.py")
+# board_check.py: fab.py and build.py compare the board checkpoint with the board's meaning hash.
+# The fixtures' status.md stops before the board checkpoint: a test records it once the board exists
+# (run_tests.checkpoint_board), as the coordinator does after the user agrees it.
+COPIED = ("hwcommon.py", "kicad_env.py", "project_settings.py", "kicad_pro_defaults.json", "fab.py", "board_check.py")
 SKILL_DIR = "hwskills"   # where a project keeps its copies of the skill's scripts
 NAME = "fixture"
 PDF_TEXT = "FIXTURE TEXT 42"
@@ -66,11 +69,12 @@ CONSTRAINTS_CSV = """id,from,kind,objects,limit,enforced_by,sufficiency,standard
 CN-001,user,clearance,/A;/B,0.2,dru:netclass Signal,whole,own figure,fixture
 CN-002,user,width,/A;/B,0.25,dru:netclass Signal,whole,own figure,fixture
 CN-003,user,no_vias,/A,0,dru:a-no-vias,whole,own figure,fixture
-CN-004,DS-001,single_point,"GND island; join via",-,check:single_point CN-004,partial,datasheet,not a rule
+CN-004,DS-001,edge_distance,R1;R2,1,check:edge_distance CN-004,partial,datasheet,"a check: row fab.py runs; the fixture board meets it"
 """
 
 STATUS_MD = """Designs: logical agreed; electrical in review; physical in review
 Ownership: schematic script; board script (detail in ownership.csv)
+Checkpoints: requirements read; schematic checkpoint; 3D sign-off
 Expected DRC notes: none
 Skills version: hw-skills 0.1.0; scripts copied 2026-01-02
 """
@@ -128,19 +132,24 @@ def symbol_def(name, base):
 SYMBOLS = {"R": "R", "Conn_2": "Conn_2"}
 
 
+# The designator on the fab layer, for the assembly drawing (fab.py fails a part with none there).
+FAB_REF = ('(fp_text user "${REFERENCE}" (at 0 0 0) (layer "F.Fab") (uuid "%s") '
+           '(effects (font (size 0.5 0.5) (thickness 0.08))))')
+
+
 def footprint_body(name):
     """Graphics and pads of a footprint, as (attr, lines, pads); pads are (number, kind, x, y)."""
     if name == "R_0603":
         lines = ['(fp_rect (start -1.5 -0.75) (end 1.5 0.75) (stroke (width 0.05) (type default)) (fill no) '
                  '(layer "F.CrtYd") (uuid "%s"))',
                  '(fp_rect (start -0.8 -0.4) (end 0.8 0.4) (stroke (width 0.1) (type default)) (fill no) '
-                 '(layer "F.Fab") (uuid "%s"))']
+                 '(layer "F.Fab") (uuid "%s"))', FAB_REF]
         pads = [("1", "smd", -0.8, 0.0), ("2", "smd", 0.8, 0.0)]
         return "smd", lines, pads
     lines = ['(fp_rect (start -1.3 -1.3) (end 1.3 3.84) (stroke (width 0.05) (type default)) (fill no) '
              '(layer "F.CrtYd") (uuid "%s"))',
              '(fp_rect (start -1.27 -1.27) (end 1.27 3.81) (stroke (width 0.1) (type default)) (fill no) '
-             '(layer "F.Fab") (uuid "%s"))']
+             '(layer "F.Fab") (uuid "%s"))', FAB_REF]
     pads = [("1", "thru_hole", 0.0, 0.0), ("2", "thru_hole", 0.0, 2.54)]
     return "through_hole", lines, pads
 
@@ -511,6 +520,7 @@ sys.exit(b.finish())
 
 LIB_STATUS_MD = """Designs: logical agreed; electrical in review; physical in review
 Ownership: schematic script; board script (detail in ownership.csv)
+Checkpoints: requirements read; schematic checkpoint; 3D sign-off
 Expected DRC notes: none
 Skills version: hw-skills 0.1.0; scripts copied 2026-01-02
 """

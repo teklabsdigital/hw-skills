@@ -28,7 +28,7 @@ Send only the generic part number to search engines and supplier sites (WR-11).
 
 **A copy not from the maker.** Check its identity (MPN, document number) and its revision. Check it is complete and unaltered: reject a copy with an added cover page or with pages missing. Compare its values with the maker's copy before they enter a design row. If the maker's copy cannot be had, mark the README line and each row from it "not confirmed latest".
 
-**Every figure comes from a saved file.** A figure read from a web page that was not saved cannot be read again. Save the source in `datasheets/` with a README line, or mark the figure "not re-checkable" where it is used. `table_check.py datasheets` checks that every file in `datasheets/` has a README line and a text extract. A maker's product page, read for the lifecycle of a part, is saved as text under the name `datasheets/<MPN>_product-page.txt`; `table_check.py parts` compares it with `design/parts.csv` (`references/requirements-parts.md`, Parts check).
+**Every figure comes from a saved file.** A figure read from a web page that was not saved cannot be read again. Save the source in `datasheets/` with a README line, or mark the figure "not re-checkable" where it is used. `table_check.py datasheets` checks that every file in `datasheets/` has a README line and a text extract. A maker's product page, read for the lifecycle of a part, is saved as text under the name `datasheets/<MPN>_product-page.txt`; `table_check.py parts` compares it with `design/parts.csv` (`references/requirements-parts.md`, Parts check). A web page saved as PDF may come out as one very tall page that renders badly; save it as text, or print it to a paged PDF. Some pages load their tables by script, so a fetch reads nothing: ask the user for a saved paged PDF or a screenshot, with the exact settings to enter.
 
 **Documents that need care.** A document that may not be copied (a standard's preview, a file whose copyright notice forbids it) is committed or kept out as the `Third-party PDFs committed:` line of `design/status.md` and `references/repository.md` say. If it is kept out, its README line still records the URL, revision and date, and says "not committed". For a very large PDF in several languages, save the whole file, extract and render only the pages in the working language, and record which pages in the README line.
 
@@ -48,7 +48,7 @@ You must be able to look at rendered pages. If you cannot, say so in the report'
 
 The fetch brief renders every page of each saved PDF once, into `design/renders/<datasheet>_p<page>.png`, at a scale that keeps the smallest figure text legible (the script's default does; check one drawing page and render again larger if it is not). It lists in its report, and in `datasheets/README.md`, the pages with no text layer, so every pass reads those from the renders. `<datasheet>` is the file name in `datasheets/` without `.pdf`, so parts that share one datasheet share its renders. `<page>` is the PDF page number, counted from 1 at the first page of the file, not the number printed on the page. With the macOS script: `swift pdfpage.swift datasheets/<datasheet>.pdf all design/renders/<datasheet>`. It leaves pages already rendered as they are, so a second run writes nothing.
 
-- Passes read these renders and never write into `design/renders/`, so passes that run at the same time cannot collide.
+- Passes read these renders and never write into `design/renders/`, so passes that run at the same time cannot collide. One exception: a datasheet no fetch unit handled (one an adopted project already held, or one a research unit saved) has no renders or inventory. Then the pass makes them, once, in the shared folders, and only if its brief names them in its allowed writes; otherwise it stops and says so.
 - A pass that needs a larger view of a small figure or table renders that page again into `design/passes/zoom/<datasheet>_p<page>_<perspective>.png`, at the scale it needs. It never touches the shared renders. The merge deletes `design/passes/zoom/`.
 - A delegated document a pass fetches itself is rendered by that pass, under its own file name, and listed in its report.
 - After the merge, the pages behind figure and graph rows are kept, so a reviewer can check the reading. The merge deletes the rest; they can be made again from the saved PDF. `table_check.py compliance` lists the renders no row cites.
@@ -216,20 +216,20 @@ For each row:
 
 People write datasheets, and every maker's datasheets have mistakes and places that disagree with each other. Expect them, often (WR-22).
 
-1. **Check the log first.** Look in `design/decisions.md` for the same MPN and datasheet revision. If the user has decided this point already, follow that decision and cite it. Do not ask again.
+1. **Check the log first.** Look in `design/decisions.md` for the same MPN and datasheet revision. If this point is decided already, follow that decision and cite it. Do not ask again.
 2. **Quote both places**, each with its section, page and figure or table, in the row's `evidence` and in the report.
 3. **Never quietly take the convenient reading.** Not the one that makes the design easier, nor the one you read first.
 4. **Decide whether it is material.** It is material if either reading could change a part value, a rating margin, a footprint, the layout or the cost.
-   - **Material:** put it to the user as a numbered decision. Give both readings, which one is the cautious one, and your recommendation. Design to the cautious reading meanwhile, and keep the row open. The coordinator logs the user's answer with the MPN and revision, so the question is not asked again when the part is used again.
+   - **Material:** report it as a decision for the coordinator. Give both readings, which one is the cautious one, and your recommendation. The coordinator decides it on the cautious reading and reports it to the user, who may overturn it; a reading that would change a requirement or the cost goes to the user first. Design to the cautious reading meanwhile, and keep the row open. The coordinator logs the decision with the MPN and revision, so the question is not asked again when the part is used again.
    - **Not material:** log it in `design/findings.csv` (category risk, the two places quoted) and carry on.
 5. **Look for a newer revision or an erratum** that settles it, and say what you found.
 
 Cases seen in practice:
 
-- **Two package drawings that disagree**, for example the drawing and the land pattern give different pad sizes, or two pages give different pin 1 marks. A footprint is always material. Say which reading is the cautious one and use it meanwhile, and recommend the drawing that matches the maker's own land pattern or evaluation board where one does. The footprint is not final until the user decides.
+- **Two package drawings that disagree**, for example the drawing and the land pattern give different pad sizes, or two pages give different pin 1 marks. A footprint is always material. Say which reading is the cautious one and use it meanwhile, and recommend the drawing that matches the maker's own land pattern or evaluation board where one does. The footprint is not final until the decision is logged.
 - **An equation or rule that the datasheet's own example breaks**, for example a formula gives one value and the typical application fits another. Quote both, work the equation with the example's numbers in a calculation row, and say which reading leaves more margin.
 
-This is not WR-20. There, a user habit disagrees with the datasheet, and the datasheet wins. Here, the datasheet disagrees with itself, and the user decides.
+This is not WR-20. There, a user habit disagrees with the datasheet, and the datasheet wins. Here, the datasheet disagrees with itself, and the cautious reading is decided and reported.
 
 ## Perspective passes
 
@@ -239,7 +239,7 @@ Every pass reads the whole datasheet (or, for a datasheet split by its inventory
 
 Passes write only their staging files (Merging passes). Where a pass "feeds" a main table below, it puts the data in its staged rows and its report, and the merge writes the main table: `design/pins.csv`, `design/parts.csv` (`msl`, `peak_reflow`, package) and the rest. A combined pass that works alone, with no merge after it, writes the main tables itself.
 
-**Logical pass.** What the part does. Pin functions and alternates, and which the design uses. Modes and how they are entered. Configuration, strapping and boot pins. Interfaces and their exact variants and speeds. Start-up, reset, sleep, wake and fault behaviour: the state of every pin during reset and boot, and every control input's required state. The typical application as a connection list. Feeds: `design/pins.csv` functions and power-up columns, the logical design, the firmware instructions (`design/firmware.md`).
+**Logical pass.** What the part does. Pin functions and alternates, and which the design uses. Modes and how they are entered. Configuration, strapping and boot pins. Interfaces and their exact variants and speeds. Start-up, reset, sleep, wake and fault behaviour: the state of every pin during reset and boot, and every control input's required state. The typical application as a connection list. Feeds: `design/pins.csv` functions and power-up columns, the logical design, the firmware instructions (`firmware/instructions.md`).
 
 **Electrical pass.** Absolute maximum ratings, in every state, not only steady state. Recommended operating conditions. Thresholds, levels, input impedance and leakage. Timing. Supply current in each mode, power dissipation, thermal resistance and junction limits. Protection and ESD ratings. External component values, their tolerances and the design equations. Graphs that values depend on, read from the renders. Feeds: rows with design values and margins, worst-case scripts in `design/calcs/`, typical-application differences.
 
@@ -268,7 +268,7 @@ A merge is its own brief, given to one worker after all passes have reported. No
 1. Copy every staged row into `design/compliance.csv` with the next free DS- IDs. IDs are never reused.
 2. Two rows that quote the same text become one row with both perspective tags. Never drop a row because another pass "covered it" in different words; keep both if the wording differs in meaning.
 3. Combine the section claims into `design/sections.csv`: `claimed_by` lists every perspective that claimed the section; the row counts are summed per perspective.
-4. Copy every staged finding into `design/findings.csv` with the next free FD- IDs. A row or finding that names a provisional ID gets the new one. List the provisional IDs beside the new ones in the report.
+4. Copy every staged finding into `design/findings.csv` with the next free FD- IDs, and every side remark in each pass report that has no staged row (WR-16); a cell that cites a report section is rewritten to cite the row or decision ID. A row or finding that names a provisional ID gets the new one. List the provisional IDs beside the new ones in the report.
 5. Run `table_check.py sections`, `table_check.py compliance` and `table_check.py findings`. Resolve every flag. A section no pass claimed is read in full, from its renders, and claimed: it gets rows, or its "no instructions here" note. A layout, grounding, application or typical-application section gets that note only after you have read it yourself; if you cannot tell, give it a row or raise it as a decision. List in the report every section you claimed this way.
 6. Where two passes read the same place differently, or a pass reported a datasheet error, handle it as in Errors and inconsistencies.
 7. Add a `datasheets/README.md` line for any delegated document a pass fetched.
@@ -322,8 +322,8 @@ Pin numbering at board level (pads against the package drawing of the exact part
 A pin-check brief goes to a different worker from the one that wrote the pin table, for every microcontroller, module and connector, and any part the user names.
 
 1. For each row of the part in `design/pins.csv`, open the source named in `source` and `source_page`: the configurator export, the vendor data file, or the datasheet pin table, rendered (never the text extract alone).
-2. Check the pin number, name, `functions`, `used_function` and the power-up columns against it.
-3. Set `confirmed` to "yes" only for rows you checked yourself and found right. A row that is wrong is a finding, with the source quoted; leave it unconfirmed.
+2. Check the pin number, name, `functions`, `used_function` and the power-up columns against it. At the parts stage `used_function` may not be set yet: confirm the rest. A row whose `used_function` is set or changed after it was confirmed (when its sheet is drawn) goes back to unconfirmed: whoever changes it clears `confirmed`, and a second worker checks the row again.
+3. Set `confirmed` to "yes" only for rows you checked yourself and found right in fact against the cited source. A row that is wrong is a finding, with the source quoted; leave it unconfirmed, and name the difference of fact. A cell that is right but could be fuller is logged as a finding and does not block confirmation: the check ends on fact, not on completeness.
 4. List every row you could not confirm (source unreadable, ambiguous, missing), with the source page, under "Data needed from the user". The coordinator puts them to the user as one batch at the schematic checkpoint.
 
 This never holds up other work: open rows are listed, and the engineer decides.
@@ -338,7 +338,7 @@ Record the data source and its version in `source`. If you find machine-readable
 
 The highest-trust source for a microcontroller's pin table is the engineer's own assignment in the maker's configuration tool: it shows that each pin supports the function assigned and that peripherals do not clash.
 
-If the engineer chose this route (asked at the schematic stage):
+If the engineer chose the configurator route (asked with the parts, at ST3, before the pin table is written):
 
 1. Ask the engineer for the exported pin report or project file, with the tool name and version.
 2. Save it in `datasheets/` next to the part's datasheet.
@@ -346,4 +346,4 @@ If the engineer chose this route (asked at the schematic stage):
 4. A human confirms the rows (`confirmed` = yes).
 5. If the schematic and the export disagree, that is a finding. The export wins unless the engineer decides otherwise.
 
-Firmware pin definitions generated from the table are reserved for the firmware stage. Record them in the firmware instructions (`design/firmware.md`) only as a pointer to `design/pins.csv`.
+Firmware pin definitions generated from the table are reserved for the firmware stage. Record them in the firmware instructions (`firmware/instructions.md`) only as a pointer to `design/pins.csv`.

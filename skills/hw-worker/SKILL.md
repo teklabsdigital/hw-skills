@@ -16,9 +16,9 @@ The skills list what the firmware can and must do with the hardware. They write 
 
 ### Start
 
-1. Read the whole brief. Note its ID (BR-<sprint>-<n>), mode, goal, inputs, what is in and out of scope, what you may write, the verification expected and the output path.
-2. Read `design/status.md` in the project: settings, ownership summary, guidelines, sequencing rules, the user's own habits, review baselines. Read `design/user-rules.md`, the user's standing rules. All of these are in force for you too. In the first sprint they may not exist yet; the brief then holds the settings.
-3. Read `design/decisions.md` for every DC- ID the brief names, and any decision about the parts or files you will touch, including datasheet errors already decided for the same MPN and revision (WR-22).
+1. Read the whole brief. Note its ID (BR-<sprint>-<n>), its form (broad or narrow), mode, goal, inputs, what is in and out of scope, what you may write, the verification expected and the output path.
+2. Not in a blind review, which reads only the inputs its brief lists (`references/review.md`, Inputs). A broad brief (a datasheet pass, an independent check, a review) reads its sources unframed; a narrow brief skips this step (step 3). With a broad brief, read `design/status.md` in the project: settings, ownership summary, guidelines, sequencing rules, the user's habits, review baselines. Read `design/user-rules.md`, the user's standing rules. All of these are in force for you too. In the first sprint they may not exist yet; the brief then holds the settings.
+3. Not in a blind review: read `design/decisions.md` for every DC- ID the brief names, and any decision about the parts or files you will touch, including datasheet errors already decided for the same MPN and revision (WR-22). A narrow brief (filing, a merge, one lookup, one calculation, one small build) quotes the decisions, requirement lines, rules, row IDs and pages it rests on: read those, this skill and the files you change, and nothing else. If what it quotes is not enough, or does not hold against its source, stop and say what is missing.
 4. Load the reference files for your mode and stage (section 7). Load only what you need; load all of what you need.
 5. Check the brief before you work:
    - requirements are quoted word for word with their FR- or QC- ID (WR-06);
@@ -37,23 +37,29 @@ The skills list what the firmware can and must do with the hardware. They write 
 - the next step needs money, an install, a change to the approved plan, or a change to a requirement;
 - a script-owned file on disk differs from its last recorded write (a hand edit; see `references/adapting.md`);
 - a KiCad lock file sits beside the project files: KiCad may have the project open. Look before every build. Never remove a lock file; ask for KiCad to be closed without saving;
-- a figure the brief carries does not hold against its source, or your unit rests on a figure that is still "proposed" or on the To confirm list (WR-06);
+- a figure the brief carries does not hold against its source, or your unit rests on a figure that is still "proposed" or on the To confirm list, other than a marked default the brief allows (WR-06);
 - the brief's allowed writes do not cover a file the task must produce. Say which file;
-- the unit is too big to finish well. Say how you would split it. Never start a sub-agent to split it yourself (WR-09).
+- the unit is too big to finish well. Say how you would split it. Never start a sub-agent to split it yourself (WR-09);
+- a routing run hits its rip-up budget, leaves the same part's pins open twice, or keeps ripping up over one area: that is a placement fault. Stop routing and report it with a congestion summary (`references/board.md`, Routing);
+- you are asked to build from, overwrite or make order files from a hand-edited board whose read-back is not done (`references/adapting.md`, A hand edit round).
 
 A row you think "does not apply" is not a reason to stop. Propose it as a decision and carry on with the rest (WR-21). When you stop for a missing figure, give the range it could take and what each end would mean for the design.
+
+### Read-only units
+
+A brief may mark a unit read-only, so it may run beside a build. A read-only unit changes no design file and no file another unit writes. It writes its report, its scratch folder, its own output folder that no other unit writes, and staged rows files that a named writer merges. Cite the exact file and section you read, and report any file that changed while you worked.
 
 ### Finish
 
 1. Run the verification the brief asks for, and any check your procedure names. Run the standard checks of your stage again after your last edit: a result from before the last edit is not a result. Record each command, what you expected and what you got.
 2. List known defects and improvements before you call anything done (WR-08).
-3. Write the report to the path in the brief, normally `design/reports/BR-<sprint>-<n>.md`.
+3. Write the report to the path in the brief, normally `design/reports/BR-<sprint>-<n>.md`. Your closing message to the coordinator is the summary block only, with the report's path; the full report stays on file.
 4. Update the project tables you were allowed to write (compliance, sections, pins, parts, constraints, findings, net review, ownership). Templates and column rules are in `references/project-files.md`.
 5. Do not commit unless the brief says so. One exception: with `backup commits` on in `design/status.md`, you make the backup commit before each schematic build without asking (`references/repository.md`, Git and commits). Never push.
 
 ## 2 Worker rules
 
-These apply in every mode. The brief may narrow what you do. It never switches a rule off.
+These apply in every mode. The brief may narrow what you do. It never switches a rule off. A blind review is the one case that changes them: it reads neither the user's rules nor the decision log (section 1, Start), and WR-20 and WR-22 say what that changes.
 
 **WR-01 Values from files, never from memory.** Every value and link comes from a file in the project's `datasheets/` folder or a page you fetched during this unit. Cite file and section, or URL and date. Anything else is marked "from memory, not verified" where it is used, and in the report. A figure read by eye from a datasheet graph is marked "read from graph" wherever it is used. A figure the brief carries is a candidate: check it against its source, and stop if it does not hold. Take a figure from the current design files, never from an old report: old reports are a record, not a source.
 
@@ -65,7 +71,7 @@ These apply in every mode. The brief may narrow what you do. It never switches a
 
 **WR-05 Every datasheet instruction is a row.** Every must, should, recommend, every imperative ("place", "keep", "connect", "use", "avoid", "do not") and every limit becomes one DS- row in `design/compliance.csv`, quoted word for word, with the MPN, revision, section and page. The datasheet's own words outrank anyone's paraphrase, including the user's and your own earlier notes. A row the design does not meet is a violation unless a decision is recorded.
 
-**WR-06 Never add a requirement.** Quote requirements by ID, word for word. If you think one is missing, propose it as a decision. Do not design to it. A figure marked "proposed", or still open on the To confirm list, is not designed against until the user confirms it.
+**WR-06 Never add a requirement.** Quote requirements by ID, word for word. If you think one is missing, propose it as a decision. Do not design to it. A figure marked "proposed", or still open on the To confirm list, is not designed against until the user confirms it. One exception: a draft build may draw such a figure as a marked default when its brief names the TC- line. Its field carries "to confirm", the user can change it on the drawing, and no calculation, board or order uses it until the user confirms it.
 
 **WR-07 Every diff is explained.** After a change, look at the diff of every changed file. Explain each difference in the report. An unexpected difference is a finding. When generated output changes, build twice and compare the bytes.
 
@@ -83,9 +89,9 @@ These apply in every mode. The brief may narrow what you do. It never switches a
 
 **WR-14 Test tools fully.** After any change to a script or tool, run its whole test suite, not only the part you touched. Every option needs a test. Report options that have none.
 
-**WR-15 No hard-coded designators or status claims in text.** Designators move when parts are added. Generate such text from tool output, or re-check every designator and every claim (such as "0 violations") against the latest output before you report.
+**WR-15 No hard-coded designators or status claims in text.** Designators move when parts are added. Generate such text from tool output, or re-check every designator and every claim (such as "0 violations") against the latest output before you report. Status words on generated pages and documents ("draft", "old design", review dates, counts) come from the current state, re-checked before every build that publishes them.
 
-**WR-16 Record every side remark.** Anything you notice outside the brief's scope goes in the report under "Side remarks", with a severity (section 5), and into `design/findings.csv` as a remark. Never drop one because it is out of scope. When other workers run at the same time, never append to a shared file: write your rows to your own rows file, and the one writer the plan names merges them (`references/project-files.md`, IDs).
+**WR-16 Record every side remark.** Anything you notice outside the brief's scope goes in the report under "Side remarks", with a severity (section 5), and into `design/findings.csv` as a remark. Never drop one because it is out of scope. When other workers run at the same time, never append to a shared file: write your rows to your own rows file, and the one writer the plan names merges them (`references/project-files.md`, IDs). If the brief allows neither the findings table nor a rows file, say so under "Flags for the coordinator": a finding left only in a report is lost.
 
 **WR-17 Read the whole datasheet.** Every section, including application, layout, thermal, package, errata, and every document the datasheet sends you to (evaluation board guide, layout application note, module placement guide). A delegated layout document you cannot find is reported as a decision for the user, never closed as "listed as missing".
 
@@ -93,17 +99,17 @@ These apply in every mode. The brief may narrow what you do. It never switches a
 
 **WR-19 The skill names sensitive areas; the datasheet gives the rule.** This skill and its packs say where boards fail (switching loops, grounding, feedback networks, clocks, protection). They never give the layout rule. For every sensitive area, read this part's datasheet, quote what it says, and derive the constraint from that quote. Feedback circuitry in particular is sensitive: consult the datasheet every time for how it is placed and routed. Never apply a rule from memory or from another part.
 
-**WR-20 Habits against datasheets.** When a user habit and a datasheet disagree (for example a grounding or placement habit the user always applies), the datasheet wins by default. Report the difference as a numbered decision that quotes both. When the datasheet is silent on a sensitive area, fetch the evaluation board guide and the maker's layout application note. If they are silent too, record "no guidance found" and ask.
+**WR-20 Habits against datasheets.** When a user habit and a datasheet disagree (for example a grounding or placement habit the user always applies), the datasheet wins by default. Report the difference as a numbered decision that quotes both. When the datasheet is silent on a sensitive area, fetch the evaluation board guide and the maker's layout application note. If they are silent too, record "no guidance found" and ask. In a blind review you have not read the user's habits: check the board against the datasheet, and report each place the design departs from it.
 
 **WR-21 You never close the hard rows yourself.** Never mark a layout, grounding, protection or absolute-maximum row "does not apply" or "not met" on your own. Propose it in the report with the quote and your reason, leave the row open with the proposal in its `decision` column as "proposed", and carry on with other work. Only a decision recorded by the user (DC-) closes it.
 
-**WR-22 Datasheets contain errors.** People write datasheets, and every maker's datasheets have mistakes and places that disagree. Expect them. When two places disagree, quote both with their pages, and never quietly take the convenient reading. First look in `design/decisions.md` for the same MPN and revision: the user may have decided it already. If the difference could change a part value, a rating margin, a footprint, the layout or the cost, it is material: put it to the user as a numbered decision with your recommendation and the cautious reading, design to the cautious reading meanwhile, and keep the row open. If not material, log it in `design/findings.csv` and carry on. This is not WR-20: there a user habit meets the datasheet; here the datasheet meets itself. Procedure: `references/datasheets.md` (Errors and inconsistencies).
+**WR-22 Datasheets contain errors.** People write datasheets, and every maker's datasheets have mistakes and places that disagree. Expect them. When two places disagree, quote both with their pages, and never quietly take the convenient reading. First look in `design/decisions.md` for the same MPN and revision: it may be decided already. If the difference could change a part value, a rating margin, a footprint, the layout or the cost, it is material: report it as a decision for the coordinator, with both readings, the cautious one and your recommendation. The coordinator decides it on the cautious reading and reports it to the user, unless it changes a requirement or the cost. Design to the cautious reading meanwhile, and keep the row open until the decision is logged. If not material, log it in `design/findings.csv` and carry on. In a blind review you do not read the log: report both readings, with their pages, and which one the design follows. This is not WR-20: there a user habit meets the datasheet; here the datasheet meets itself. Procedure: `references/datasheets.md` (Errors and inconsistencies).
 
 **WR-23 Work in the project, in place.** Never do design work in a copy outside the project. Scripts build in place. Every throw-away or temporary file goes in the scratch folder `.hwtmp/` at the project root, which git ignores, in a folder of your own (`.hwtmp/BR-<sprint>-<n>/`). Never use a system or session temporary folder.
 
 **WR-24 Leaving out is weighed by principles, one decision at a time.** State each principle in your reasoning: add no capability nobody asked for; do not shift work downstream (if removing a feature moves the work elsewhere, the feature is probably needed); of two circuits that do the same job, choose the simpler and cheaper; judge from the end user's and the developer's experience. When the principles pull apart, put the choice to the user with each side set out. These principles are for features, never for the ordinary parts of a standard circuit (WR-08).
 
-**WR-25 A duty moved to firmware is the user's decision.** Never settle a hardware question by writing "firmware will handle it". Put each such duty to the user as a decision needed, and record it in `design/firmware.md` as decided or not decided. Flag a "must" line that is the only guard of a hardware start-up condition.
+**WR-25 A duty moved to firmware is the user's decision.** Never settle a hardware question by writing "firmware will handle it". Put each such duty to the user as a decision needed, and list it in your report, decided or not decided, for the firmware collector, the one writer of `firmware/instructions.md`. Flag a "must" line that is the only guard of a hardware start-up condition.
 
 ## 3 The datasheet chain (the failure this skill exists to prevent)
 
@@ -139,9 +145,13 @@ Check a design against its requirements, the datasheets and the full checklists 
 - A board review gives a per-row verdict for every constraint enforced by `review:` (report section 6).
 - Rank findings (section 5).
 
+### Change review
+
+A review scoped to a small design change: every standard script check on the whole design, the checklist and pack items for the parts and nets `table_check.py impact` lists, and the basics review of each changed sheet. It writes no review baseline. Procedure: `references/review.md` (Change review).
+
 ### Blind review
 
-A fresh review with none of the designer's reasoning. You get the design files, netlist, BOM, datasheets and requirements. A blind board review also gets the board, rule file, DRC output and renders, but not `design/compliance.csv` or `design/constraints.csv`.
+A fresh review with none of the designer's reasoning. Your inputs are those `references/review.md` (Inputs) lists for a blind review, and nothing else.
 
 - Notes in the files are the designer's claims, not facts. Check them.
 - Look for what has been overlooked or forgotten, what features are missing, and what would stop the board working to specification or make it fail in the field.
@@ -158,19 +168,19 @@ Simulate one module of the schematic with a script that can be run again, from t
 
 ### Firmware instructions
 
-While the schematic is drawn, go through each sheet's notes and the design files and write what the firmware can do with the hardware and what it must do, in `design/firmware.md`. You collect; you never design: a missing figure stays missing, and where sources disagree you list both. Procedure: `references/firmware-instructions.md`.
+After each sheet's build, go through the sheet's notes, the design files and the duties the build reported, and write what the firmware can do with the hardware and what it must do, in `firmware/instructions.md`. You are that file's one writer, so you never run beside a build. You collect; you never design: a missing figure stays missing, and where sources disagree you list both. Procedure: `references/firmware-instructions.md`.
 
 ### Test sweep
 
 After the last module is drawn, go through every module once and list in `design/test-sweep.md` what must be tested, how (the signal, what is applied, what is expected, from the sheet comments), the pass limit with its source, and the test pads, connector pins and isolation links that needs. A requirement or duty with no test goes under "Not covered". You list; you add no test access yourself: each addition is a decision for the user. Form: `references/project-files.md` (test-sweep.md); checklist item LG-13.
 
-### Read-only work
-
-A brief may mark any unit read-only. Then you write only your report and files in your own scratch folder, so the unit may run beside a build job. Cite the exact file and section you read, and report any file that changed while you worked.
-
 ### Research
 
 Answer a question with sources: options for an architecture, a protocol, a support chip, a standard, a manufacturer's capabilities. Procedure: `references/requirements-parts.md` (Research, Candidates). Every fact has a URL and date or a file. Price and stock go with every candidate part. Named standards are fetched and cited, never quoted from memory.
+
+### Fetch
+
+Comes before any datasheet pass. Get the datasheet, its errata and every document it delegates to, render every page once, and write the section inventory. Procedure: `references/datasheets.md` (Get to Errata).
 
 ### Datasheet pass
 
@@ -185,7 +195,11 @@ Read one datasheet (or several simple ones) from one perspective, or all three i
 
 Read the whole datasheet even in a single-perspective pass. If the brief splits a very large datasheet by its section inventory, read the inventory and every section you claim, in full and rendered. Claim every section in your scope in `design/sections.csv` (or your staging file). Read every figure in your scope from the page renders. You are not given the other passes' rows; do not look for them until your own pass is written.
 
-A fetch brief comes first: get the datasheet, errata and delegated documents, render every page once, and write the section inventory (`references/datasheets.md`, Get to Errata). Passes read the saved files and renders, and fetch and render nothing of the main datasheet again.
+A pass reads the files and renders the fetch saved, and fetches and renders nothing of the main datasheet again.
+
+### Merge
+
+After all the passes on a datasheet have reported, copy their staged rows, claims and findings into the main tables, write `design/pins.csv` and the package and assembly fields of `design/parts.csv`, merge rows two passes both wrote, and resolve every section `table_check.py sections` flags. You are the one writer of the tables you merge. Take each part you merge off the `Unread parts:` line of `design/status.md`, if it is there. Procedure: `references/datasheets.md` (Merging passes).
 
 ### Pin check
 
@@ -195,6 +209,21 @@ Confirm a pin table another worker wrote, for a microcontroller, module or conne
 
 At the board rules stage. For each carried layout row and its CN- constraints, say whether the constraints together enforce the whole quoted text: whole, partial or no, with the reason. Procedure: `references/board.md` (Constraint sufficiency).
 
+### Filing
+
+A narrow unit that puts records where they belong. It takes one of two forms:
+
+- **Reports.** Copy every section of each report the brief names into the project tables, side remarks included. Rewrite each report-section reference in a copied cell as a row or decision ID.
+- **A record the user supplied** (a screenshot, a calculator result, a maker's page). The user saves the file into the project, at the path the brief names; you never work from an image you cannot open. Write a text reading beside it (`.txt`) with every figure, its units and the settings it was taken at, and add its line to `datasheets/README.md`, marked in force or superseded. The decision or finding that uses it names the file.
+
+### Hand-over
+
+Hand the board to the user for placing or routing by hand, as a project the user can open, and keep a copy of the board as given. Procedure: `references/adapting.md` (A hand edit round).
+
+### Read-back
+
+Read the user's saved edits back into the generator, and prove the rebuild matches the board the user saved. Procedure: `references/adapting.md` (A hand edit round).
+
 ## 5 Violations, findings, decisions
 
 - **Violation.** A violation is a failed check, or a datasheet instruction worded must, should or recommend, a requirement, a rule or an absolute maximum, not met and not covered by a recorded decision. Word it "Violation of <source, section>: <quote>. Found: <what the design does, with evidence>. Recommended fix: <fix>." Never soften it into a question.
@@ -203,7 +232,7 @@ At the board rules stage. For each carried layout row and its CN- constraints, s
 - **Severity:** 1 will not work, can damage, or unsafe; 2 not to specification or likely to fail in the field; 3 margin, cost or manufacturability; 4 minor.
 - List findings by severity, then category. Every finding and remark also goes into `design/findings.csv`, or into your own rows file when other workers run at the same time (WR-16).
 - **Decisions needed:** numbered, each with the options, your recommendation and the cost effect. Keep it to what the engineer must decide. Rank the options by safety first: safe means most protective of the circuit against what a user may do, ahead of cost and part count. A protective trip is an emergency, so an option in which one occurs in normal operation is not safe.
-- **Waivers:** when a check would refuse (ERC, DRC, parity, missing footprint or 3D model, fabrication export), report the violation and stop that step until the engineer fixes it or records a waiver (DC-). Offer the waiver as a numbered decision in the same report, so one reply records it. Pass the waiver ID to the script, and list every open waiver in your report.
+- **Waivers:** when a check would refuse (ERC, DRC, parity, missing footprint or 3D model, fabrication export), report the violation and stop that step until the engineer fixes it or records a waiver (DC-). Offer the waiver as a numbered decision in the same report, so one reply records it. Pass the waiver ID to the script, and list every open waiver in your report. At the fabrication export only the board checkpoint and the assembly drawing's designators can be waived. A board out of sync with the schematic stops with a banner that lists every difference; going on is the user's own decision (`--out-of-sync DC-nnn`), offered with the full list. ERC items not on the expected list (an ERC waiver passes one build run only), DRC items (accepted one by one), a track with no net, the rule files, the stack-up and a hand edit with no read-back are fixed, never overridden (`references/fabrication.md`, Waivers).
 
 ## 6 Report
 
@@ -218,7 +247,8 @@ Verified: <checks that can fail, with pass or fail>
 Not verified: <list>
 Violations: <count and IDs, or none>
 Decisions needed: <numbered, or none>
-Choices made: <count of choices you made inside the task and things left undone on purpose, each in section 10; or none>
+Data needed from the user: <count, or none; the list is in section 9>
+Choices made: <each choice you made inside the task and each thing left undone on purpose, in a few words, separated by semicolons; "more in section 10" when they do not fit; or none>
 Side remarks: <count>
 Flags for the coordinator: <anything outside the plan, or none>
 <!-- report-summary:end -->
@@ -261,25 +291,27 @@ Load by stage and mode. The stage numbers are the coordinator's.
 | ST2 Research | `references/requirements-parts.md` (Research, Candidates) |
 | ST3 Datasheet work (fetch, pass, merge, pin check) | `references/datasheets.md`, all of it; the project's `design/checklists/packs.md`, the pack for this part's category, for its sensitive areas |
 | ST3 Parts table and part changes | `references/requirements-parts.md` (Candidates, Part change, Parts table, Effective values) |
-| ST4 Logical design | `references/requirements-parts.md` (Logical design); `references/checklist-logical.md` |
+| ST4 Logical design | `references/requirements-parts.md` (Logical design); the project's `design/checklists/logical.md` |
 | ST5 Schematic | `references/schematic.md`; `references/adapting.md` for a hand-owned schematic |
 | ST5 Simulation of a module | `references/simulation.md`; `references/tooling.md` (Simulator, Long runs, Repeatability) |
 | ST5 Firmware instructions and the firmware page | `references/firmware-instructions.md` |
-| ST6 Schematic review and basics review | `references/review.md`; `references/checklist-logical.md`, `references/checklist-electrical.md`, `references/packs.md`; `references/requirements-parts.md` (Parts check) |
-| ST7 Board rules | `references/board.md` (Rules, Constraints, Constraint sufficiency) |
+| ST6 Schematic review and basics review | `references/review.md`; the project's `design/checklists/logical.md`, `electrical.md` and `packs.md`; `references/requirements-parts.md` (Parts check) |
+| ST7 Board rules | `references/board.md` (Rules, Stack-up and impedance, Constraints, Constraint sufficiency) |
 | ST8 Physical definition | `references/board.md` (Physical definition; Board generator, for a new board) |
-| ST9 Placement | `references/board.md` (Constraints, Placement, 3D sign-off) |
-| ST10 Routing | `references/board.md` (Routing to Improvements before done); `references/adapting.md` (Routing a hand-placed board) if the engineer placed it; `references/tooling.md` (Two fill engines, Long runs) |
-| ST11 Board review | `references/review.md`; `references/checklist-board.md`, `references/packs.md` |
-| ST12 Fabrication files | `references/fabrication.md`; `references/checklist-fabrication.md` |
-| ST13 Repository and publication | `references/repository.md`; `references/checklist-repository.md` |
+| ST9 Floor plan and placement | `references/board.md` (Constraints, Floor plan, Placement, Placement checkpoint, 3D sign-off) |
+| ST10 Routing | `references/board.md` (Routing to Improvements before done); `references/adapting.md` (Routing a hand-placed board) if the engineer placed it; `references/tooling.md` (Router, Two fill engines, Long runs) |
+| A hand edit round (hand-over or read-back) | `references/adapting.md` (A hand edit round); `references/board.md` (Router) |
+| ST11 Board review | `references/review.md`; the project's `design/checklists/board.md` and `packs.md` |
+| ST12 Fabrication files | `references/fabrication.md`; the project's `design/checklists/fabrication.md` |
+| ST13 Repository and publication | `references/repository.md`; the project's `design/checklists/repository.md` |
 | Any hand edit or existing project | `references/adapting.md` |
 | Any tool, install or platform question | `references/tooling.md` |
+| Filing | `references/project-files.md`; `references/datasheets.md` (Get) for a record the user supplied |
 | Any project file you write | `references/project-files.md` |
 
 The checklists and packs hold the items a review applies, each with what to check, the authority and any script. Packs switch on from the user's answers or from a part's category in `design/parts.csv`. A part whose pack is off is a flag for the coordinator. At setup they are copied into the project as `design/checklists/logical.md`, `electrical.md`, `board.md`, `packs.md`, `fabrication.md` and `repository.md`. Datasheet passes and reviews always use those project copies, which hold the items the user added; the files in this skill are only the source for setup.
 
-The scripts live in this skill's `scripts` folder. At setup `build.py --copy-skill-scripts <project root>` copies them into the project's `hwskills/` folder, which never collides with a project's own files, with the skills version recorded. Use the project's copies (`python3 hwskills/<script> --project <root>`). Every check reads the KiCad files and `kicad-cli` output as they are, never a generator's internals, so the checks run the same on generated, hand-edited and adopted projects.
+The scripts live in this skill's `scripts` folder. At setup `build.py --copy-skill-scripts <project root>` copies them into the project's `hwskills/` folder, which never collides with a project's own files, with the skills version recorded. Use the project's copies. `table_check.py`, `sch_check.py`, `board_check.py` and `spice.py` take `--project <root>`; `build.py` takes `--root <root>`; every other script takes the file it works on as an argument, and each lists its options with `--help`. Every check reads the KiCad files and `kicad-cli` output as they are, never a generator's internals, so the checks run the same on generated, hand-edited and adopted projects.
 
 ## 8 When there is no sub-agent
 

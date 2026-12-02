@@ -34,8 +34,10 @@ It must pass before any change is offered for commit. It checks:
 - the wrapper files have the fields their tool needs;
 - no model names, agent tool names or tool-specific paths in the canonical text in `skills/`;
 - the writing rules below;
-- the report summary block in the coordinator's brief reference matches the one in the worker skill (once both exist). In both `skills/hw-coordinator/references/briefs.md` and `skills/hw-worker/SKILL.md`, the "## Summary" heading sits outside the markers, and only the eight summary lines sit between `<!-- report-summary:start -->` and `<!-- report-summary:end -->`; change both copies together;
+- the report summary block in the coordinator's brief reference matches the one in the worker skill (once both exist). In both `skills/hw-coordinator/references/briefs.md` and `skills/hw-worker/SKILL.md`, the "## Summary" heading sits outside the markers, and only the nine summary lines sit between `<!-- report-summary:start -->` and `<!-- report-summary:end -->`; change both copies together;
 - the decision-log entry form in `skills/hw-coordinator/references/decision-log.md` matches the one in `skills/hw-worker/references/project-files.md`, between `<!-- decision-entry:start -->` and `<!-- decision-entry:end -->`; change both copies together;
+- the modes on the brief template's `Mode:` line in `skills/hw-coordinator/references/briefs.md` are exactly the `###` sections of "4 Modes" in `skills/hw-worker/SKILL.md`; add or rename a mode in both;
+- a blind review is given none of the designer's reasoning: the "Blind" rows of the Inputs table in `skills/hw-worker/references/review.md` give no decision log, user rules, status file, compliance or constraints table, rule file or project file, and the worker skill's Blind review section points to that table instead of listing inputs;
 - every script command the text names in a code span is a word that script knows;
 - no shipped file holds a term from the owner's deny-list. The list is kept outside the repository. Give its path with `--deny-terms` or in `HW_SKILLS_DENY_TERMS`; with no list the check is skipped and says so;
 - no shipped file points into the git-ignored working folder or into the separate test folder beside the repository;

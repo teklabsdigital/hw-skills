@@ -25,7 +25,7 @@ The file holds the current state only. Each item holds its current text; replace
 11. For each power source, ask: its environment, its misuse cases, what happens with two sources connected at once, and how the user sees which source is in use.
 12. Test points: what the user wants for bench work, and for production test and programming.
 13. Board profile: which board-type switches are on or off and why (from the first-session table and part choices).
-14. Firmware instructions: start `design/firmware.md` now (template in `references/project-files.md`). It is filled sheet by sheet at the schematic stage (`references/firmware-instructions.md`). The skills list what firmware can and must do; they write no firmware.
+14. Physical definition: every measured figure the user gives, written verbatim with what it is measured to (near edge, centre or far edge) and from which board edge, in one frame (template in `references/project-files.md`). Mark the figures that are your own reading. A missing reference point is a To confirm line, never a guess.
 
 Report the items to confirm as a numbered list. Each is a To confirm line with its own TC- ID, in the form `references/project-files.md` gives.
 
@@ -52,13 +52,15 @@ At ST4, add the "Logical design" section to `design/requirements.md`:
 - the hardware needs of field update and stored data;
 - assembly variants and not-fitted parts.
 
-The logical design ends in a set of module definitions. Each module maps to exactly one sub-sheet of the schematic. The schematic is hierarchical in KiCad's own form: the top sheet shows the modules as boxes joined by nets, and nothing else (`references/schematic.md`, Sheets). Write each module's purpose, edge nets, parts and open points in `design/modules.md`, and the tables the scripts read: one row per module in `design/modules.csv` and one row per net between modules in `design/module-nets.csv` (columns in `references/project-files.md`).
+The logical design ends in a set of module definitions. Each module maps to one sub-sheet of the schematic, or to one titled frame on a single sheet, as the sheet style on the `Habits:` line of `design/status.md` says; the style is asked before you propose sheets, with a proposal sized to the design (`references/schematic.md`, Sheets). Never propose a hierarchy of many sheets for a small design without that answer. Write each module's purpose, edge nets, parts and open points in `design/modules.md`, and the tables the scripts read: one row per module in `design/modules.csv` and one row per net between modules in `design/module-nets.csv` (columns in `references/project-files.md`).
 
 Derive what the user needs, not only what the brief lists. Every non-obvious connection (for example a wake line to a second pin) is put to the user as a numbered decision with its cost on the board (track length, pins used). Never change the architecture without the user; propose it, and the coordinator asks.
 
 Before the logical design is accepted, show the user every off-board item (connector, cable, control, indicator, source, load) as the physical thing it is: what it looks like, where it sits and what plugs into it. A name in a block list is not enough.
 
-Apply the logical checklist (`references/checklist-logical.md`) and report each item's result.
+**Area, early.** Once the package size is set, and before the schematic fixes the footprints, give the user an area figure: the courtyards of the planned parts plus the gap between them the user chose, against the free board area (outline less fixed parts, keep-outs, the antenna area and its clear space), with an allowance for routing. Use `board_check.py area_budget` where a board outline exists; otherwise make the same sum in a script in `design/calcs/`. There is no fixed pass mark. State the routing allowance with the figure; when the courtyards and the gap leave less free area than that allowance, the figure is over its allowance and goes to the user as a decision with options and their figures (smaller packages, fewer not-fitted positions, edge pads).
+
+Apply the logical checklist, the project's copy in `design/checklists/logical.md`, and report each item's result.
 
 ## Research
 
@@ -86,13 +88,15 @@ When parts are proposed for a block:
 - A rating from a distributor's attribute table is a lead only. Read the figure and its conditions from the maker's datasheet before it is used.
 - Flag a headline figure that the datasheet gives only as typical. If another package of the same part could be taken, say what changes with it (thermal resistance, ratings, pinout).
 - Compare the part's rated temperature range with the ambient limit plus the rise inside the enclosure at full load, not with ambient alone. Write the assumed rise as an assumption.
+- Check each candidate's height against the enclosure's height limit for its side of the board (the size ceiling in the brief) when it is proposed, not at the 3D sign-off. If the brief gives no ceiling, say so.
+- For a protection part on a pair, check from the package drawing that its pinout lets the pair pass in the transceiver's pin order without splitting.
 - A part in series with the main current is reported with its loss in watts at full current, not only its resistance or voltage drop.
 - For a node shared by two blocks, give one table of every part on that node: the voltage at normal, at surge and in each named single-fault case, against each part's rating.
 - Check the interface variant at selection against the requirement, from the datasheet's own words.
 - Look in the datasheet for alternatives that meet the requirement differently (a lower crystal frequency with an internal multiplier, a different package of the same die).
 - Prefer common parts from several makers where the circuit allows; use the user's package size, through-hole or SMD, and assembly route from `design/status.md`.
 - Show the cost effect of each choice on the running total.
-- Any part that raises the cost needs the user's approval (the coordinator asks).
+- A part that breaks a cost target or ceiling the user set needs the user's approval (the coordinator asks). A dearer part inside them is the coordinator's choice: give its cost effect.
 
 ## Part change
 
@@ -100,9 +104,17 @@ When a part changes, including a swap under the same designator:
 
 1. Check the new part against every requirement it touches: speed, voltage, current, temperature, interface variant, package, cost (WR-18). A substitute that "covers the actual job" but breaks a stated requirement is not a substitute; report it.
 2. Check stock now. If stock is short, widen the search: other packages, other makers, other frequencies with a multiplier.
-3. Run the datasheet passes for the new part (`references/datasheets.md`). Every row carries the new MPN.
+3. Run the datasheet passes for the new part (`references/datasheets.md`), unless it is a value in the same series (below). Every row carries the new MPN.
 4. Run `table_check.py stale` and `table_check.py impact <designator>` to list the rows, pins, constraints and reviews the old part's MPN touches; they are reopened.
 5. Report the cost effect and what must be reviewed again.
+
+**A value in the same series.** When the new MPN is in the same datasheet document and revision as the old, and differs from it only in the value code that datasheet's ordering table lists (a resistor of another value in the same series, for example), skip step 3: there is no new fetch and no new pass. Instead:
+
+- copy each row that names the changed designator, with the new MPN and that designator, and check each copy against the new value: a rating can change with the value;
+- mark the old pin and parts rows superseded by the part-change decision (`references/project-files.md`, General rules). `table_check.py stale` passes over a pin row whose `confirmed` cell, or a parts row whose `variant` cell, starts "superseded" and names the decision. It does not yet pass over a compliance row marked that way: mark each old compliance row "does not apply" under the same decision, which it does pass over, and say so in the report. These rows belong to a part no longer in the design, and the copies carry the verdicts, so they are not proposals for the user's row list;
+- run `table_check.py stale`. It must pass.
+
+Steps 1, 2, 4 and 5 still apply.
 
 ## Chosen parts
 
@@ -117,13 +129,13 @@ When the user names a part for a kind of position (for example "use this part fo
 `design/parts.csv` is the single source of BOM fields (template in `references/project-files.md`).
 
 - Every fitted part has the four sourcing fields: manufacturer, manufacturer part number, supplier, supplier part number. They are researched on the supplier's page, fetched in this run, never guessed. Check that the supplier part number really is that MPN, on a date.
-- The same base number with a different suffix, or from another maker, is a different part. It gets its own datasheet check and is never treated as the chosen part.
+- The same base number with a different suffix, or from another maker, is a different part. It gets its own datasheet check and is never treated as the chosen part. The one exception is a value in the same series, under one datasheet and revision (Part change).
 - Research the supplier numbers during design, for the assembler the user plans and for buying parts by hand, so a BOM can be uploaded either way.
 - Fill `role` and `category`. A `category` that belongs to a pack switches the pack on; say so in the report.
 - Fill `package` from the MPN's ordering information and check the footprint matches it.
 - Fill `lifecycle`, `temp_grade`, `msl`, `peak_reflow`, `alternate` from the maker's and supplier's pages. The lifecycle is that of the exact orderable code, and the maker's page it was read on is saved (Parts check, step 2).
 - Every part has a footprint that exists and a 3D model, or a waiver (DC-). `table_check.py parts` checks the fields, dates, packages, footprints and models.
-- A part drawn as a placeholder is an open item: a To confirm line that says what must be known to close it.
+- A part drawn as a placeholder is an open item: a To confirm line that says what must be known to close it. A draft may carry "to be chosen" sourcing fields only while a research unit is already reading stock for them, and no board work starts on a part whose stock was not read.
 - Keep a running cost total at the project quantity, including the assembler's fees from `design/fab-capabilities.csv` (per-part loading fees, part classes, double-sided and through-hole fees, minimum quantities, attrition).
 - Totals and counts are never counted by hand. `table_check.py parts-totals` computes them from the rows; give its output.
 

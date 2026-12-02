@@ -6,7 +6,7 @@ A good review finds what would stop the board working to specification or make i
 
 ## Contents
 
-Inputs; Order of work; Pin item one; Schematic review; Basics review; Board review; Blind review; Thermal; Ranking; Side remarks; Re-review; Growing checklists; When to stop.
+Inputs; Order of work; Pin item one; Schematic review; Basics review; Board review; Change review; Blind review; Thermal; Ranking; Side remarks; Re-review; Growing checklists; When to stop.
 
 ## Inputs
 
@@ -14,8 +14,8 @@ Inputs; Order of work; Pin item one; Schematic review; Basics review; Board revi
 |---|---|
 | Schematic | schematic, exported netlist, BOM, `design/parts.csv`, `design/pins.csv`, `design/compliance.csv`, `design/sections.csv`, `design/net-review.csv`, `design/calcs/`, datasheets, requirements, decisions, the checklists and switched-on packs |
 | Board | board file, rule file, project file, DRC output, `design/constraints.csv`, the layout and grounding rows of `design/compliance.csv`, the datasheet layout, grounding and application pages, renders, the board checklist and switched-on packs |
-| Blind schematic | design files, netlist, BOM, datasheets, requirements. Nothing of the designer's reasoning |
-| Blind board | board, rule file, DRC output, renders, datasheets, requirements. Not `design/compliance.csv`, not `design/constraints.csv` |
+| Blind schematic | the schematic files, netlist, BOM, datasheets, requirements, the checklists and switched-on packs. Nothing of the designer's reasoning: not `design/status.md`, `design/decisions.md`, `design/user-rules.md` or the design tables |
+| Blind board | board, DRC output, renders, datasheets, requirements, the board checklist and switched-on packs. Not `design/compliance.csv`, not `design/constraints.csv`, and not the rule or project file, which hold the rules written from `design/constraints.csv`; nor the files the blind schematic row leaves out |
 
 The project's copies of the checklists are in `design/checklists/`; use them, since they may have grown. If the brief names only part of a checklist, apply all of it anyway and say so under Deviations.
 
@@ -87,14 +87,35 @@ Scope: the physical design, with its own checklist. It gets its own reviewer, se
 3. For every constraint enforced by `review:`, give a per-row verdict in report section 6: met, not met, or cannot tell. Evidence for a verdict is a measurement or coordinates read from the board file, with the command used, compared with the datasheet's words or figure. A render, or a pointer to the datasheet figure alone, gives "cannot tell". A verdict reached by hand is listed under "Not verified" as well. `table_check.py constraints` fails if a `review:` constraint has no verdict in the latest board review. A "not met" verdict is a violation: it fails unless a DC- decision covers it, named on the verdict line ("CN-014 not met (DC-031): ...") or as the decision of the constraint's DS- row. "cannot tell" with no decision is listed, and fails from the board checkpoint.
 4. Run the board checks and the aids (`copper_area`, `loop_area`, `node_capacitance`). Compare each aid's number with what the datasheet says, and say whether it meets it.
 5. Compare the layout with the datasheet's layout example and the evaluation board layout. Each difference is a finding with a reason, or a question.
-6. Apply the board checklist and switched-on packs in full: return paths, decoupling per pin, via counts and positions, thermal vias, keep-outs, clearances by voltage, protection placement in the signal direction, edges and holes, mechanical stress on ceramic capacitors, assembly access and marks, fiducials and tooling holes, silkscreen against the agreed silkscreen plan, artefacts, copper balance.
+6. Apply the board checklist and switched-on packs in full: return paths, decoupling per pin (a capacitor that reaches its pin only through planes is a finding), via counts and positions, thermal vias, keep-outs, clearances by voltage, protection placement in the signal direction, controlled lines as series paths with their branches classed (`board_check.py path_width`), the stack-up against its record (`board_check.py stackup`), edges and holes, mechanical stress on ceramic capacitors, assembly access and marks, fiducials and tooling holes, silkscreen against the agreed silkscreen plan (`board_check.py silk`), artefacts and track ends off a pad's anchor, same-net copper laid twice, copper balance.
 7. Thermal at board level (below).
+8. Write every verdict on a datasheet row into the `board_result` column of `design/compliance.csv`, or into a staged rows file whose writer the brief names and who merges it in the same turn. The placement, review and fab checkpoints read that column; a verdict left only in a report is lost.
+9. A DRC figure you quote comes from a command-line run on the committed file, with its counts.
+
+## Change review
+
+For a small design change (the brief says so). It does not replace the full review at the next checkpoint.
+
+1. Pin item one, for each part added or changed.
+2. Run every standard script check on the whole design, as in Order of work, step 2. A change can break something far from it.
+3. Run `table_check.py impact` on each changed designator and new part, and apply the checklist and pack items to the parts and nets it lists. For a new part, include its nets once drawn.
+4. The basics review (above) of each changed sheet. You did not draw it, so it needs no other worker.
+5. Rank findings and write the report. Name the baseline commit you reviewed against.
+
+A change review writes no `Review baselines:` entry, so the checks that read the latest board review's verdicts never read a partial review. The coordinator records the full review as due at the next checkpoint.
 
 ## Blind review
 
 You have not been given the designer's reasoning, on purpose. Notes in the files are the designer's claims, not facts. Find what has been overlooked or forgotten, what features are missing, and what would stop this board working to specification or make it fail in the field.
 
 For a blind board review: read each part's datasheet layout, grounding and application sections yourself and check the board against them. You are not given the designer's list of datasheet rows. List every datasheet instruction you checked, with part, section, page, quote and verdict. Any that has no DS- row is logged afterwards as an extraction miss, with `found_by` "blind review"; the coordinator charges it to the perspective whose scope it was in, and new rows and constraints follow.
+
+Follow Order of work with these changes, so you never open a file the Inputs table leaves out:
+
+- skip step 2: the scripted checks read the design tables, and the normal review runs them;
+- pin item one: check each pin against the datasheet's pin table, the symbol and the footprint yourself, never against `design/pins.csv`;
+- at board level, run DRC (KiCad applies the rule file; do not open it) and the board checks that need no constraint row; skip `board_check.py` runs that read `design/constraints.csv`;
+- write findings only to the staged rows file the brief names, never into `design/findings.csv`.
 
 Blind reviews have found real errors before (an interface the controller could not support, a supply margin, reset states, missing footprints). Be thorough rather than quick.
 
@@ -122,7 +143,7 @@ Physical (board review):
 - Severity: 1 will not work, can damage, or unsafe; 2 not to specification or likely to fail in the field; 3 margin, cost or manufacturability; 4 minor.
 - List findings by severity, then category. Each finding has an FD- ID, location, evidence (file, section, quote, measurement) and a recommendation.
 - Violations quote their source: "Violation of <part> datasheet <section>: <quote>."
-- Every finding goes into `design/findings.csv`.
+- Every finding goes into `design/findings.csv`, or into the staged rows file the brief names.
 
 ## Side remarks
 

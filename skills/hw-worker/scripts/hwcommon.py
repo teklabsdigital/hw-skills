@@ -20,7 +20,7 @@ import os
 import re
 import subprocess
 
-SKILLS_VERSION = "0.2.0"        # the hw-skills version these scripts belong to
+SKILLS_VERSION = "0.3.0"        # the hw-skills version these scripts belong to
 
 # ---------------------------------------------------------------- project tables
 # Columns exactly as in the worker's references/project-files.md. Scripts check them.
@@ -52,7 +52,21 @@ TABLES = {
     "constraints-reviewed.csv": ("id", "kind", "objects", "limit", "enforced_by", "review", "date"),
     # Scan hits a person looked at and accepted (table_check.py scan).
     "scan-reviewed.csv": ("file", "line", "kind", "reason", "decided_by"),
+    # The board's floor plan, before placement: zones, channels and keep-outs (board_check.py floorplan).
+    "floorplan.csv": ("kind", "name", "layer", "area", "nets", "order", "note"),
+    # The one stack-up record in force (board_check.py stackup; fab.py order notes).
+    "stackup.csv": ("layer", "kind", "thickness_mm", "material", "dk", "source"),
+    # Controlled lines (fab.py order notes; board_check.py path_width).
+    "impedance.csv": ("class", "mode", "target_ohm", "layer", "ref_layers", "width_mm", "gap_mm", "spacing_mm",
+                      "source"),
+    # DRC items accepted one by one (fab.py; drc_accepted() below).
+    "drc-accepted.csv": ("type", "description", "position", "items", "rule", "net", "decision"),
+    # The board definition, asked when the board process starts (table_check.py boarddef).
+    "board-definition.csv": ("item", "value", "source", "note"),
 }
+FLOORPLAN_KINDS = ("zone", "channel", "keepout")
+STACKUP_KINDS = ("board", "copper", "prepreg", "core", "mask")
+IMPEDANCE_MODES = ("single", "coplanar", "differential", "coplanar-differential")
 
 # Allowed values (compliance.csv, sections.csv, parts.csv, findings.csv).
 KINDS = ("must", "should", "recommend", "limit", "typical-only", "calculation", "figure", "graph", "errata",
@@ -105,8 +119,9 @@ def is_hard(row):
 #   review:<checklist ID>                 a verdict in every board review
 BOARD_CHECKS = ("distance", "same_island", "single_point", "plane_one_piece", "via_count", "keepout",
                 "net_length", "noisy_distance", "decouple_per_pin", "edge_distance", "ref_plane",
-                "via_in_pad", "artefacts")
-BOARD_AIDS = ("copper_area", "loop_area", "node_capacitance")     # numbers only, never an enforcer
+                "via_in_pad", "artefacts", "escape", "pad_snap", "contain", "stackup", "path_width", "pad_join",
+                "silk", "fill_area", "floorplan")
+BOARD_AIDS = ("copper_area", "loop_area", "node_capacitance", "area_budget")     # numbers only, never an enforcer
 ENFORCER_RE = re.compile(
     r"^(?:dru:(?P<rule>\S(?:.*\S)?)"
     r"|check:(?P<check>[a-z_]+) (?P<cn>CN-\d{3,})"
@@ -128,6 +143,36 @@ def parse_enforcer(text):
             return None
         return ("check", m.group("check"), m.group("cn"))
     return ("review", m.group("review"), None)
+
+
+# When a carried layout or grounding row can first be judged on the board, from the enforcers of its
+# constraints: a check that reads only part positions at the placement checkpoint (ST9); a rule file
+# rule or any check that reads copper once the board is routed (ST10); a reviewer's verdict at the
+# board review (ST11). A row takes the latest of its constraints; a row with no constraint, ST9.
+PLACEMENT_CHECKS = ("contain", "distance", "edge_distance", "escape", "floorplan", "stackup")
+LAYOUT_PHASES = ("ST9", "ST10", "ST11")
+
+
+def constraint_phase(row):
+    """ST9, ST10 or ST11 for one constraints.csv row (see PLACEMENT_CHECKS)."""
+    enf = parse_enforcer(row.get("enforced_by", ""))
+    if not enf or enf[0] == "review":
+        return "ST11"
+    if enf[0] == "check" and enf[1] in PLACEMENT_CHECKS:
+        return "ST9"
+    if enf[0] == "check" and enf[1] == "decouple_per_pin" and "direct:yes" not in row.get("objects", ""):
+        return "ST9"
+    return "ST10"
+
+
+def layout_phase(row, constraints):
+    """The checkpoint at which a carried compliance row can first get its board result: the latest
+    phase of the constraints it is carried to (carried_to, or constraints whose from is the row)."""
+    ids = set(split_list(row.get("carried_to", "")))
+    mine = [c for c in constraints if c.get("id") in ids or c.get("from") == row.get("id")]
+    if not mine:
+        return "ST9"
+    return max((constraint_phase(c) for c in mine), key=LAYOUT_PHASES.index)
 
 
 # ---------------------------------------------------------------- CSV tables
@@ -186,6 +231,17 @@ def write_table(path, name, rows):
 def split_list(value):
     """A field holding several values separated by ';'."""
     return [v.strip() for v in (value or "").split(";") if v.strip()]
+
+
+SUPERSEDED_RE = re.compile(r"^\s*superseded\b", re.I)
+
+
+def superseded(r):
+    """A pins.csv row (its confirmed cell) or parts.csv row (its variant cell) kept for the record after a
+    part change: the cell starts with "superseded" and names the DC- decision that changed the part.
+    It is history: the checks that compare rows with the design pass it over."""
+    cell = r.get("confirmed") if "confirmed" in r else r.get("variant", "")
+    return bool(SUPERSEDED_RE.match(cell or "")) and bool(DC_RE.search(cell or ""))
 
 
 # ---------------------------------------------------------------- files
@@ -297,6 +353,53 @@ def status_lines(design_dir):
         return f.read().splitlines()
 
 
+BOARD_CHECKPOINT_ITEM = "board checkpoint"
+
+
+def checkpoints_passed(design_dir):
+    """The checkpoints on the 'Checkpoints:' line of design/status.md, lower case, one per item joined
+    by ';' (for example "requirements read; schematic checkpoint; 3D sign-off; board checkpoint"). The
+    coordinator writes an item when the user has agreed that checkpoint. A line that still holds the
+    template's angle brackets records nothing."""
+    for line in status_lines(design_dir):
+        m = re.match(r"^Checkpoints:\s*(.*)$", line.strip())
+        if m:
+            value = m.group(1)
+            if "<" in value or ">" in value:
+                return []
+            return [x.strip().lower() for x in value.split(";") if x.strip()]
+    return []
+
+
+def board_checkpoint_items(design_dir):
+    """The board checkpoint items (ST11) on the 'Checkpoints:' line of design/status.md, in order."""
+    return [x for x in checkpoints_passed(design_dir)
+            if x == BOARD_CHECKPOINT_ITEM or x.startswith(BOARD_CHECKPOINT_ITEM + " ")]
+
+
+def board_checkpoint_recorded(design_dir):
+    """True when the 'Checkpoints:' line of design/status.md names the board checkpoint (ST11), with or
+    without a board hash. Order files need the hash too (board_checkpoint_hash)."""
+    return bool(board_checkpoint_items(design_dir))
+
+
+BOARD_HASH_LEN = 16         # hex characters of the board's meaning hash recorded and compared
+BOARD_HASH_RE = re.compile(r"(?:^|\s)board:([0-9a-f]{%d,64})(?![0-9a-z])" % BOARD_HASH_LEN)
+
+
+def board_checkpoint_hash(design_dir):
+    """The board's meaning hash recorded with the board checkpoint, or None. The item reads
+    "board checkpoint board:<hash>" and any free text after it (a date, a DC-); <hash> is at least the
+    first 16 hex characters of `board_check.py compare --hash BOARD`. When the line holds more than one
+    board checkpoint item, the last one is in force. None when there is no item, or the item in force
+    has no board:<hash>."""
+    items = board_checkpoint_items(design_dir)
+    if not items:
+        return None
+    m = BOARD_HASH_RE.search(items[-1])
+    return m.group(1) if m else None
+
+
 EXPECTED_NOTE_RE = re.compile(r'^\s*-\s*"(?P<text>[^"]+)"\s+on\s+(?P<item>.+?),\s*(?P<dc>DC-\d{3,})\s*$')
 
 
@@ -321,6 +424,108 @@ def expected_erc_items(design_dir):
     return expected_list(design_dir, "Expected ERC items", "ERC item")
 
 
+def review_baselines(design_dir):
+    """[(kind, BR- ID, commit)] from the 'Review baselines:' line of design/status.md (placeholders skipped)."""
+    field = next((line.split(":", 1)[1] for line in status_lines(design_dir) if line.startswith("Review baselines:")), "")
+    return [m.groups() for m in re.finditer(r"(schematic|board) review (BR-\d+-\d+) at ([0-9a-fA-F]{4,40})", field)]
+
+
+class ReviewError(Exception):
+    pass
+
+
+def board_review_verdicts(design_dir):
+    """(report name, {CN-: (verdict, {DC- on the line})}) from section 6 of the latest board review named in
+    status.md, or (None, {}) when none is recorded. table_check.py constraints and fab.py read the verdicts
+    here. Raises ReviewError when status.md names a report that is missing."""
+    boards = [b for b in review_baselines(design_dir) if b[0] == "board"]
+    if not boards:
+        return None, {}
+    br = boards[-1][1]
+    path = os.path.join(design_dir, "reports", br + ".md")
+    if not os.path.isfile(path):
+        raise ReviewError("status.md names board review %s, but design/reports/%s.md is missing" % (br, br))
+    verdicts, inside = {}, False
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("## "):
+                inside = bool(re.match(r"^## 6\b", line))
+                continue
+            if inside:
+                for cn in CN_RE.findall(line):
+                    m = re.search(r"\b(not met|met|cannot tell)\b", line, re.I)
+                    if m:
+                        verdicts[cn] = (m.group(1).lower(), set(DC_RE.findall(line)))
+    return br, verdicts
+
+
+def review_verdict_state(row, br, verdicts, comp, dcs):
+    """How one constraints.csv row stands in the latest board review: (state, covering decisions). state is
+    "no review" (none recorded), "missing" (no verdict for a review: row), "met", "covered" (not met or
+    cannot tell under a DC- on the verdict line or of the row's DS- source), "not met" or "cannot tell"
+    (with no decision), or "" (not a review: row and no verdict)."""
+    enf = parse_enforcer(row["enforced_by"])
+    is_review = bool(enf) and enf[0] == "review"
+    if row["id"] not in verdicts:
+        if not is_review:
+            return "", []
+        return ("missing" if br else "no review"), []
+    verdict, line_dcs = verdicts[row["id"]]
+    ds = comp.get(row["from"], {})
+    cover = sorted(d for d in line_dcs if d in dcs) or ([ds["decision"]] if decision_closes(ds.get("decision")) else [])
+    if verdict == "met":
+        return "met", []
+    return ("covered" if cover else verdict), cover
+
+
+POWER_REF_RE = re.compile(r"#(PWR|FLG)\w*")     # the reference of a power symbol or a power flag
+
+
+def erc_form(text):
+    """An ERC text with the number of every power symbol and power flag reference left out (#PWR104
+    reads as #PWR). Several power symbols sit on one net, and KiCad names any one of them, not the
+    same one in every run."""
+    return POWER_REF_RE.sub(lambda m: "#" + m.group(1), text)
+
+
+def erc_hits(expected, violation):
+    """The expected ERC items, as (text, item, DC-) tuples, that one violation of the ERC report matches:
+    the text is in the violation's description, and the item starts one of its item descriptions.
+    Both sides are compared in erc_form(), so the match does not depend on which power symbol is named."""
+    text = erc_form(violation.get("description", ""))
+    items = [erc_form(i.get("description", "")) for i in violation.get("items", [])]
+    return [e for e in expected if erc_form(e[0]) in text
+            and any(d == erc_form(e[1]) or d.startswith(erc_form(e[1]) + " ") for d in items)]
+
+
+def erc_review(report, expected):
+    """A kicad-cli ERC report (JSON, every severity) against the expected ERC items of design/status.md.
+    Returns (violations, new, gone): every violation, those no expected item matches, and the expected
+    items no violation matches. build.py's ERC stage and fab.py use this one comparison."""
+    bad = [v for sheet in report.get("sheets", []) for v in sheet.get("violations", [])]
+    new, seen = [], set()
+    for v in bad:
+        hit = erc_hits(expected, v)
+        seen.update(hit)
+        if not hit:
+            new.append(v)
+    return bad, new, [e for e in expected if e not in seen]
+
+
+def erc_text(v):
+    """One ERC violation as a line: severity, type, description and its items."""
+    items = [i.get("description", "") for i in v.get("items", [])]
+    return "%s %s: %s (%s)" % (v.get("severity"), v.get("type"), v.get("description"), "; ".join(items))
+
+
+def erc_lines(bad, new, gone, expected):
+    """The lines that list an ERC review: each violation (new ones marked when items are expected) and
+    each expected item no longer found."""
+    out = ["%s%s" % ("new: " if expected and v in new else "", erc_text(v)) for v in bad]
+    out += ['no longer found: "%s" on %s, %s' % e for e in gone]
+    return out
+
+
 def expected_list(design_dir, heading, what):
     lines = status_lines(design_dir)
     notes, errors = [], []
@@ -341,6 +546,163 @@ def expected_list(design_dir, heading, what):
                               % (what, follow.strip()))
         break
     return notes, errors
+
+
+def expected_missing(expected, found):
+    """The expected items (text, item, DC-) that no reported item matched. KiCad gives no item for some
+    faults (a footprint that lacks a pad the symbol has), so an expected item that disappears is a change
+    to look at, not a pass: every caller reports these as problems."""
+    return [e for e in expected if e not in found]
+
+
+# ---------------------------------------------------------------- accepted DRC items (design/drc-accepted.csv)
+# One key function for every script that reads the list. A row accepts one DRC violation, keyed by:
+#   one board item:   type, description (the item's description as KiCad's JSON report gives it) and
+#                     position "x y" (mm, to 0.01 mm);
+#   two board items:  type and items: "<item description> at <x> <y>" for each, joined by ";", in either
+#                     order (KiCad gives the two in either order from run to run);
+#   a via-count kind: type, rule (KiCad's whole description of the violation, the count included) and
+#                     net. KiCad names any one item of the connection from run to run, so the item is
+#                     not part of the key.
+# A violation that matches no row still stops the build; an accepted item at a new place is a new item;
+# a row that matches nothing any more is reported as gone, so the list never hides anything.
+VIA_COUNT_TYPES = ("too_many_vias",)
+NET_IN_ITEM_RE = re.compile(r"\[([^\]]*)\]")
+
+
+def _pos(item):
+    p = item.get("pos") or {}
+    return round(num(p.get("x")), 2), round(num(p.get("y")), 2)
+
+
+def drc_key(v):
+    """The key of one violation of kicad-cli's DRC JSON report (see above); None when it has no items."""
+    items = v.get("items", []) or []
+    if v.get("type") in VIA_COUNT_TYPES and items:
+        m = NET_IN_ITEM_RE.search(items[0].get("description", ""))
+        return ("count", v.get("type"), v.get("description", ""), m.group(1) if m else "")
+    if not items:
+        return None
+    return ("items", v.get("type"), tuple(sorted((i.get("description", ""), _pos(i)) for i in items)))
+
+
+def _xy_text(text):
+    parts = (text or "").replace(",", " ").split()
+    if len(parts) != 2 or num(parts[0], None) is None or num(parts[1], None) is None:
+        return None
+    return round(float(parts[0]), 2), round(float(parts[1]), 2)
+
+
+def drc_row_key(row):
+    """(key, problem) of one row of design/drc-accepted.csv."""
+    t = row.get("type", "").strip()
+    if not t:
+        return None, "no type"
+    if row.get("net", "").strip() or t in VIA_COUNT_TYPES:
+        if not row.get("rule", "").strip() or not row.get("net", "").strip():
+            return None, "a via-count item needs rule (KiCad's description) and net"
+        return ("count", t, row["rule"].strip(), row["net"].strip()), ""
+    items = split_list(row.get("items", ""))
+    if items:
+        out = []
+        for it in items:
+            desc, sep, at = it.rpartition(" at ")      # the position is always last
+            xy = _xy_text(at)
+            if not sep or xy is None:
+                return None, "items: write each as <description> at <x> <y>, joined by ';' (got %r)" % it
+            out.append((desc.strip(), xy))
+        return ("items", t, tuple(sorted(out))), ""
+    xy = _xy_text(row.get("position", ""))
+    if not row.get("description", "").strip() or xy is None:
+        return None, "one item needs description and position \"x y\" in mm"
+    return ("items", t, ((row["description"].strip(), xy),)), ""
+
+
+def drc_accepted(design_dir):
+    """(rows, problems) of design/drc-accepted.csv: each row gets "_key". A missing file is no rows.
+    A row with no DC- decision, a key that cannot be read or a key used twice is a problem."""
+    rows = read_table(os.path.join(design_dir, "drc-accepted.csv"))
+    problems, seen = [], {}
+    known = decision_ids(design_dir)
+    have_log = os.path.isfile(os.path.join(design_dir, "decisions.md"))
+    for r in rows:
+        where = "design/drc-accepted.csv line %d" % r["_line"]
+        key, bad = drc_row_key(r)
+        r["_key"] = key
+        if bad:
+            problems.append("%s: %s" % (where, bad))
+        elif key in seen:
+            problems.append("%s: the same item as line %d" % (where, seen[key]))
+        else:
+            seen[key] = r["_line"]
+        dc = r.get("decision", "").strip()
+        if not DC_RE.fullmatch(dc):
+            problems.append("%s: decision must be one DC- ID, got %r" % (where, dc))
+        elif have_log and dc not in known:
+            problems.append("%s: %s is not in design/decisions.md" % (where, dc))
+    return rows, problems
+
+
+def split_accepted(violations, rows):
+    """(accepted [(violation, row)], other [violation], gone [row]) of a DRC report's violations against
+    the rows of drc_accepted(). A row matches at most one violation; a second identical violation is other."""
+    by_key = {}
+    for r in rows:
+        if r.get("_key"):
+            by_key.setdefault(r["_key"], []).append(r)
+    used, accepted, other = set(), [], []
+    for v in violations:
+        cands = [r for r in by_key.get(drc_key(v), []) if id(r) not in used]
+        if cands:
+            used.add(id(cands[0]))
+            accepted.append((v, cands[0]))
+        else:
+            other.append(v)
+    gone = [r for r in rows if r.get("_key") and id(r) not in used]
+    return accepted, other, gone
+
+
+def describe_row(row):
+    """One accepted row as a line for a report."""
+    k = row.get("_key")
+    if not k:
+        return "%s (unreadable row)" % row.get("type", "")
+    if k[0] == "count":
+        return "%s on net %s: %s" % (k[1], k[3], k[2])
+    return "%s: %s" % (k[1], "; ".join("%s at %s %s" % (d, x, y) for d, (x, y) in k[2]))
+
+
+def accepted_row_text(v):
+    """The drc-accepted.csv fields (type, description, position, items, rule, net) that accept violation v,
+    for a report that lists new items so the user can accept them one by one."""
+    k = drc_key(v)
+    if not k:
+        return None
+    if k[0] == "count":
+        return {"type": k[1], "description": "", "position": "", "items": "", "rule": k[2], "net": k[3]}
+    if len(k[2]) == 1:
+        d, (x, y) = k[2][0]
+        return {"type": k[1], "description": d, "position": "%g %g" % (x, y), "items": "", "rule": "", "net": ""}
+    return {"type": k[1], "description": "", "position": "", "rule": "", "net": "",
+            "items": ";".join("%s at %g %g" % (d, x, y) for d, (x, y) in k[2])}
+
+
+# ---------------------------------------------------------------- the firmware instructions
+
+FIRMWARE_FILE = "firmware/instructions.md"      # public, in every project (relative to the project root)
+OLD_FIRMWARE_FILE = "design/firmware.md"
+
+
+def firmware_instructions(root):
+    """Path of the firmware instructions, firmware/instructions.md under the project root. When only the
+    old design/firmware.md is there, ProjectError says to move it. The path may not exist yet."""
+    new = os.path.join(root, *FIRMWARE_FILE.split("/"))
+    old = os.path.join(root, *OLD_FIRMWARE_FILE.split("/"))
+    if not os.path.isfile(new) and os.path.isfile(old):
+        raise ProjectError("the firmware instructions are in %s; move the file to %s (the firmware "
+                           "instructions are public, the design records need not be)" % (OLD_FIRMWARE_FILE,
+                                                                                          FIRMWARE_FILE))
+    return new
 
 
 # ---------------------------------------------------------------- S-expressions
@@ -505,6 +867,19 @@ def board_summary(root):
             "footprints": fps, "counts": counts, "nets": sorted(nets)}
 
 
+def board_only_joined(board):
+    """Board-only footprints whose pads join a net, as problem lines, from a board_summary. A part joined to
+    a net comes from the schematic, the source of truth; only a part joined to nothing (a bare mounting hole,
+    a logo) is placed on the board directly. table_check.py boarddef and fab.py (out of sync) use it."""
+    out = []
+    for fp in board["footprints"]:
+        nets = sorted(set(p["net"] for p in fp["pads"] if p["net"]))
+        if "board_only" in fp["attrs"] and nets:
+            out.append("%s is a board-only footprint joined to %s: a part joined to a net comes from the schematic "
+                       "(add its symbol there), or joins no net" % (fp["ref"] or fp["lib_id"], ", ".join(nets)))
+    return out
+
+
 def schematic_summary(root):
     """Summary of a parsed .kicad_sch: symbols by reference, and counts of drawn items.
 
@@ -639,6 +1014,19 @@ def project_root_of(path):
         if parent == d:
             return None
         d = parent
+
+
+def scratch_dir(path, prefix="scratch-"):
+    """A new folder for one run's scratch files in .hwtmp/ at the root of the project that path belongs to
+    (project_root_of), never a system temporary folder; the caller removes it. With no project root
+    found (a board outside any project), a system temporary folder, as there is no project to use."""
+    import tempfile
+    root = project_root_of(path)
+    if not root:
+        return tempfile.mkdtemp(prefix=prefix)
+    top = os.path.join(root, ".hwtmp")
+    os.makedirs(top, exist_ok=True)
+    return tempfile.mkdtemp(prefix=prefix, dir=top)
 
 
 def design_dir_for(path):
