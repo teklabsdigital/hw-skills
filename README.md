@@ -35,9 +35,11 @@ Plan to read every plot and answer many questions. The checkpoints are where you
 
 The skills come from two real projects and one grid router (https://github.com/teklabsdigital/hw-gridrouter; a project pins a tagged release where one exists, else an exact commit, and may use your own checkout of it beside the project).
 
-**The first board** is a Bluetooth OBD-II dongle for a vehicle's CAN bus (https://github.com/teklabsdigital/hw-obd2-dongle). It is a reasonably complex design: a 100 V buck converter, vehicle supply protection, a radio module and a CAN FD bus, with 84 parts on a 4-layer board of 50 x 36 mm. An AI drew the schematic, placed and routed the board, and wrote the fabrication and assembly files for JLCPCB, all by script, with an engineer directing. The design-rule check is clean. Its repository holds the scripts, the KiCad files, the fabrication files and a written evaluation of what the AI did well and poorly.
+**The first board** is a Bluetooth OBD-II dongle for a vehicle's CAN bus (https://github.com/teklabsdigital/hw-obd2-dongle). It is a reasonably complex design: a 100 V buck converter, vehicle supply protection, a radio module and a CAN FD bus, with 84 parts on a 4-layer board of 50 x 36 mm. An AI drew the schematic, placed and routed the board, and wrote the fabrication and assembly files for JLCPCB, all by script, with an engineer directing. The design-rule check is clean. The first one is built and works on a real vehicle. Its firmware has been thoroughly tested on the bench, including 40,000 requests in a row without a wrong answer. Its repository holds the scripts, the KiCad files, the fabrication files, the record of what was tested and what has not been measured yet, and a written evaluation of what the AI did well and poorly.
 
-**The second board** is a power converter that is significantly more complex: far higher current and many more modules. It is being designed with the skills themselves. The schematic is in progress, and several modules have been simulated in SPICE.
+**The second board** is a power converter that is significantly more complex: far higher current and many more modules. It is being designed with the skills themselves. The schematic is in progress, and several modules have been simulated in SPICE. It has not been built.
+
+**The skills have also taken a smaller board all the way.** The Blinky Xmas Star, in the hw-skills-examples repository, is a Christmas tree star with 50 colour LEDs, designed with the skills from requirements to fabrication files. One is built and working.
 
 | Stage | First board | Second, more complex board |
 |---|---|---|
@@ -46,9 +48,9 @@ The skills come from two real projects and one grid router (https://github.com/t
 | SPICE simulation of modules | Not done | In progress with the skills. New in this release. |
 | Board layout, routing, board checks | Done: routed by script, design-rule check clean | Next. Not started. |
 | Fabrication and assembly files | Done: ready for JLCPCB | After the board. |
-| Building the board, firmware, bench test | Not done | Planned. |
+| Building the board, firmware, bench test | Built, working and thoroughly bench-tested. Some measurements are still to come. | Planned. |
 
-"Done" means the stage was worked through with an engineer and its checks pass. Neither board has been built yet. The aim is a complete set of skills proven on the complex project from requirements to bench test.
+"Done" means the stage was worked through with an engineer and its checks pass. The aim is a complete set of skills proven on the complex project from requirements to bench test.
 
 `LESSONS.md` lists the lessons and where each one lives in the skills.
 
